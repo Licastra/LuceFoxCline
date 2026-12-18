@@ -8,10 +8,11 @@
         android:shortcutLongLabel="@string/app_widget_name"
         android:shortcutShortLabel="@string/app_widget_name">
 
+        <!-- LUCEFOX: match new applicationId -->
         <intent
             android:action="android.intent.action.VIEW"
             android:targetClass="com.kiktor.v2whitelist.ui.ScSwitchActivity"
-            android:targetPackage="com.kiktor.v2whitelist" />
+            android:targetPackage="com.lucefox.vpn" />
         <categories android:name="android.shortcut.conversation" />
     </shortcut>
     <shortcut
@@ -22,10 +23,11 @@
         android:shortcutLongLabel="@string/menu_item_import_config_qrcode"
         android:shortcutShortLabel="@string/menu_item_import_config_qrcode">
 
+        <!-- LUCEFOX: match new applicationId -->
         <intent
             android:action="android.intent.action.VIEW"
             android:targetClass="com.kiktor.v2whitelist.ui.ScScannerActivity"
-            android:targetPackage="com.kiktor.v2whitelist" />
+            android:targetPackage="com.lucefox.vpn" />
         <categories android:name="android.shortcut.conversation" />
     </shortcut>
 </shortcuts>

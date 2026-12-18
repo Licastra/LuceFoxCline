@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_display_name">ПроБел</string>
-    <string name="app_widget_name">ПроБел</string>
-    <string name="app_tile_name">ПроБел</string>
+    <!-- LUCEFOX: branded app display names -->
+    <string name="app_display_name">LuceFox</string>
+    <string name="app_widget_name">LuceFox</string>
+    <string name="app_tile_name">LuceFox</string>
     <string name="app_tile_first_use">Первое использование этой функции, пожалуйста, используйте приложение, чтобы добавить сервер</string>
     <string name="title_pref_add_qs_tile">Плитка в шторке быстрых настроек</string>
-    <string name="summary_pref_add_qs_tile">Добавить плитку «ПроБел» в панель уведомлений для быстрого включения</string>
-    <string name="msg_qs_tile_manual_hint">Опустите шторку уведомлений, нажмите «Редактировать» (значок карандаша) и перетащите плитку «ПроБел»</string>
+    <!-- LUCEFOX: branded QS tile hints -->
+    <string name="summary_pref_add_qs_tile">Добавить плитку «LuceFox» в панель уведомлений для быстрого включения</string>
+    <string name="msg_qs_tile_manual_hint">Опустите шторку уведомлений, нажмите «Редактировать» (значок карандаша) и перетащите плитку «LuceFox»</string>
     <string name="navigation_drawer_open">Открыть панель навигации</string>
     <string name="navigation_drawer_close">Закрыть панель навигации</string>
     <string name="migration_success">Успешный перенос данных!</string>
@@ -297,7 +299,8 @@
     <string name="summary_pref_smart_failover_stall">Сколько секунд должен длиться затык трафика перед запуском проверки. По умолчанию: 3с</string>
     <string name="failover_notification_title">Связь с сервером потеряна</string>
     <string name="failover_notification_content">Ищем новый сервер и переподключаемся...</string>
-    <string name="title_v2whitelist_settings">Фишки ПроБел</string>
+    <!-- LUCEFOX: branded settings header -->
+    <string name="title_v2whitelist_settings">Фишки LuceFox</string>
 
     <string name="title_pref_chunk_size">Размер пачки серверов</string>
     <string name="summary_pref_chunk_size">Сколько серверов тестировать за один проход (по умолчанию: 20)</string>
@@ -641,7 +644,8 @@
     <string name="msg_import_fail">Ошибка импорта данных</string>
 
     <!-- UI & Notifications -->
-    <string name="app_name">ПроБел</string>
+    <!-- LUCEFOX: branded launcher app name -->
+    <string name="app_name">LuceFox</string>
     <string name="btn_show_qr">QR</string>
     <string name="title_qr_code">QR-код</string>
     <string name="notification_action_pause">Пауза</string>
@@ -708,7 +712,8 @@
     <string name="about_version_format">Версия: v%s</string>
 
     <!-- Onboarding / Setup Wizard -->
-    <string name="onboarding_purpose_title">Для чего вам ПроБел?</string>
+    <!-- LUCEFOX: branded onboarding title -->
+    <string name="onboarding_purpose_title">Для чего вам LuceFox?</string>
     <string name="onboarding_purpose_subtitle">Выберите основной сценарий работы. Приложение автоматически включит подходящие подписки (их всегда можно изменить в настройках).</string>
     <string name="scenario_auto_title">0. Авто (Рекомендуется)</string>
     <string name="scenario_auto_desc">Умное переключение под сеть: быстрый обычный VPN на Wi-Fi и домашнем интернете, автоматический переход на Белые списки при глушилках и изоляции.</string>

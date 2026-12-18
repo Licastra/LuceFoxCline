@@ -1,0 +1,229 @@
+name: LuceFox Android Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Версия сборки (например 1.0.0; по умолчанию берётся последний тег или dev)'
+        required: false
+        type: string
+      create_release:
+        description: 'Опубликовать GitHub Release (требует заполненной version_name)'
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Signed LuceFox APK (arm64-v8a + universal)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version_name }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          PUBLISH_RELEASE="false"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            PUBLISH_RELEASE="true"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+            if [[ "${INPUT_CREATE_RELEASE}" == "true" ]]; then
+              PUBLISH_RELEASE="true"
+            fi
+          else
+            LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo "v1.0.0")
+            VERSION="${LAST_TAG#v}-build.${GITHUB_RUN_NUMBER}"
+            TAG="v${VERSION}"
+          fi
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Версия '$VERSION' не соответствует формату X.Y.Z[-суффикс]"
+            exit 1
+          fi
+
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "PUBLISH_RELEASE=$PUBLISH_RELEASE" >> "$GITHUB_ENV"
+          echo "Версия сборки LuceFox: $VERSION (release=$PUBLISH_RELEASE)"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+
+      - name: Configure Android NDK
+        run: |
+          PREINSTALLED_NDK=$(ls -d "$ANDROID_HOME"/ndk/27.* "$ANDROID_HOME"/ndk/26.* "$ANDROID_HOME"/ndk/28.* 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$PREINSTALLED_NDK" ] && [ -d "$PREINSTALLED_NDK" ]; then
+            echo "Используется предустановленный NDK: $PREINSTALLED_NDK"
+            echo "ANDROID_NDK_HOME=$PREINSTALLED_NDK" >> "$GITHUB_ENV"
+            echo "NDK_HOME=$PREINSTALLED_NDK" >> "$GITHUB_ENV"
+          else
+            NDK_VER="27.2.12479018"
+            echo "Установка NDK $NDK_VER через sdkmanager..."
+            for i in 1 2 3; do
+              echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=0 --install "ndk;$NDK_VER" && break || sleep 10
+            done
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
+            echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build libhevtun
+        run: |
+          bash compile-hevtun.sh
+          mkdir -p V2rayNG/app/libs
+          cp -r libs/* V2rayNG/app/libs/
+
+      - name: Cache Unified libv2ray
+        id: cache-v2ray
+        uses: actions/cache@v4
+        with:
+          path: V2rayNG/app/libs/libv2ray.aar
+          key: ${{ runner.os }}-lucefox-libv2ray-v4-${{ hashFiles('AndroidLibXrayLite/**/*.go', 'v2w-core/**/*.go', 'AndroidLibXrayLite/go.sum', 'v2w-core/go.sum', 'patches/android-libxray-privacy-log.patch') }}
+
+      - name: Set up Go
+        if: steps.cache-v2ray.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+
+      - name: Build Unified libv2ray (Xray Core + v2w-core Scanner)
+        if: steps.cache-v2ray.outputs.cache-hit != 'true'
+        run: |
+          export GOPROXY=https://proxy.golang.org,direct
+          go install golang.org/x/mobile/cmd/gomobile@latest || (sleep 5 && go install golang.org/x/mobile/cmd/gomobile@latest)
+          go install golang.org/x/mobile/cmd/gobind@latest || (sleep 5 && go install golang.org/x/mobile/cmd/gobind@latest)
+          gomobile init
+
+          pushd AndroidLibXrayLite
+          go mod download
+          popd
+          pushd v2w-core
+          go mod download
+          popd
+
+          ANET_DIR="$(go env GOPATH)/pkg/mod/github.com/wlynxg/anet@v0.0.5"
+          chmod -R u+w "$ANET_DIR" 2>/dev/null || true
+          sed -i '/\/\/go:linkname zoneCache/d'   "$ANET_DIR/interface_android.go" || true
+          sed -i '/var zoneCache ipv6ZoneCache/d'  "$ANET_DIR/interface_android.go" || true
+          sed -i '/\/\/go:linkname zoneCacheX/d'  "$ANET_DIR/interface_android.go" || true
+          sed -i '/var zoneCacheX ipv6ZoneCache/d' "$ANET_DIR/interface_android.go" || true
+          sed -i '/zoneCache\.update/d'            "$ANET_DIR/interface_android.go" || true
+          sed -i '/zoneCacheX\.update/d'           "$ANET_DIR/interface_android.go" || true
+
+          if ! grep -q "sanitizeCoreLogLine" AndroidLibXrayLite/libv2ray_main.go; then
+            git -C AndroidLibXrayLite apply ../patches/android-libxray-privacy-log.patch
+          fi
+          if ! grep -q "RunV2WScanner" AndroidLibXrayLite/libv2ray_main.go; then
+            sed -i '/mobasset "golang.org\/x\/mobile\/asset"/a \ \t"github.com/kiktor/v2w-core/v2wscanner"' AndroidLibXrayLite/libv2ray_main.go
+            printf '\ntype V2WScanCallback interface {\n\tOnServerSuccess(configUrl string, delay int64)\n\tOnScanComplete(totalSuccess int64, totalFailed int64)\n}\n\nfunc RunV2WScanner(configs string, maxConcurrency int64, callback V2WScanCallback) {\n\tv2wscanner.RunV2WScanner(configs, maxConcurrency, callback)\n}\n\nfunc StopV2WScanner() {\n\tv2wscanner.StopV2WScanner()\n}\n\ntype V2WFullScanCallback interface {\n\tOnServerResult(resultJson string)\n\tOnScanComplete(totalSuccess int64, totalFailed int64)\n}\n\nfunc RunV2WFullScan(configs string, maxConcurrency int64, callback V2WFullScanCallback) {\n\tv2wscanner.RunV2WFullScan(configs, maxConcurrency, callback)\n}\n\nfunc StopV2WFullScan() {\n\tv2wscanner.StopV2WFullScan()\n}\n' >> AndroidLibXrayLite/libv2ray_main.go
+          fi
+
+          pushd AndroidLibXrayLite
+          V2W_ABS="$(readlink -f ../v2w-core)"
+          go mod edit -require github.com/kiktor/v2w-core@v0.0.0
+          go mod edit -replace "github.com/kiktor/v2w-core=$V2W_ABS"
+          GOWORK=off go mod tidy
+          GOWORK=off gomobile bind -v -androidapi 21 -target=android \
+            -o ../V2rayNG/app/libs/libv2ray.aar \
+            .
+          popd
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+        working-directory: V2rayNG
+
+      - name: Decode Keystore from Secrets
+        working-directory: V2rayNG
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Не заданы обязательные секреты подписи: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > release.keystore
+          chmod 600 release.keystore
+
+      - name: Build Signed Playstore Release APKs
+        working-directory: V2rayNG
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew assemblePlaystoreRelease \
+            -PVERSION_NAME="$VERSION" \
+            -Pandroid.injected.signing.store.file="$PWD/release.keystore" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+
+      - name: Cleanup Keystore
+        if: always()
+        working-directory: V2rayNG
+        run: rm -f release.keystore
+
+      - name: Collect arm64-v8a and universal APKs & Checksums
+        run: |
+          rm -rf release-apks
+          mkdir -p release-apks
+          APK_DIR="V2rayNG/app/build/outputs/apk/playstore/release"
+          find "$APK_DIR" -maxdepth 1 -type f \( -name "*arm64-v8a*.apk" -o -name "*universal*.apk" \) -exec cp {} release-apks/ \;
+          if [ -z "$(ls -A release-apks/*.apk 2>/dev/null)" ]; then
+            echo "::error::Не найдены APK arm64-v8a / universal в $APK_DIR"
+            exit 1
+          fi
+          cd release-apks
+          sha256sum *.apk > SHA256SUMS.txt
+          cp SHA256SUMS.txt sha256sum.txt
+          ls -lh
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lucefox-android-${{ env.VERSION }}
+          path: release-apks/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: env.PUBLISH_RELEASE == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: LuceFox ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          files: |
+            release-apks/*.apk
+            release-apks/SHA256SUMS.txt
+            release-apks/sha256sum.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

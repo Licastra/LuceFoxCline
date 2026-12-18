@@ -1,6 +1,8 @@
 # Ignore data and key store files
 *.dat
 *.jks
+# LUCEFOX: ignore keystore files
+*.keystore
 
 # Ignore output JSON file
 V2rayNG/app/release/output.json
@@ -31,6 +33,8 @@ V2rayNG/local.properties
 
 # Ignore signing properties
 signing.properties
+# LUCEFOX: ignore keystore properties
+keystore.properties
 
 # Ignore shared object files
 *.so
