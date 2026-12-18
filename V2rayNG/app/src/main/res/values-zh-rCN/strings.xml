@@ -603,7 +603,8 @@
     <string name="status_waiting_for_network">无直接外网访问，正在等待网络就绪…</string>
     <string name="status_jamming_detected">检测到网络可能受限，正在搜寻可用突破节点…</string>
     <string name="status_updating_via_vpn">正在通过已连接的 VPN 更新订阅…</string>
-    <string name="app_name">ПроБел</string>
+    <!-- LUCEFOX: branded launcher app name -->
+    <string name="app_name">LuceFox</string>
     <string name="notification_action_pause">暂停</string>
     <string name="notification_action_resume">恢复</string>
     <string name="notification_content_paused">服务已暂停</string>
@@ -687,7 +688,8 @@
     <string name="gradient_anim_breathing">呼吸 (缓慢变形)</string>
     <string name="gradient_anim_reactive">反应式 (连接时流动)</string>
 
-    <string name="app_display_name">ПроБел</string>
+    <!-- LUCEFOX: branded display name -->
+    <string name="app_display_name">LuceFox</string>
     <string name="geek_mode_btn_check_services">检查服务</string>
     <string name="geek_mode_services_all_ok">所有服务均可用 ✔</string>
     <string name="geek_mode_services_checking">正在检查服务可用性…</string>

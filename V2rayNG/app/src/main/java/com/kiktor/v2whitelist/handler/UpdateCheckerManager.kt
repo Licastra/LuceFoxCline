@@ -51,7 +51,8 @@ object UpdateCheckerManager {
                 }
                 connection.requestMethod = "GET"
                 connection.setRequestProperty("Connection", "close")
-                connection.setRequestProperty("User-Agent", "v2whitelist-updater")
+                // LUCEFOX: custom updater User-Agent
+                connection.setRequestProperty("User-Agent", "lucefox-updater")
                 connection.setRequestProperty("Accept", "application/vnd.github+json")
                 connection.connect()
 

@@ -63,6 +63,8 @@ class MainActivity : HelperBaseActivity() {
     companion object {
         const val EXTRA_START_YANDEX_UPDATE = "EXTRA_START_YANDEX_UPDATE"
         const val EXTRA_AUTO_CONNECT = "EXTRA_AUTO_CONNECT"
+        // LUCEFOX: simplified main screen flag (keeps all logic intact)
+        private const val LUCEFOX_SIMPLE_UI = true
     }
 
     private val binding by lazy {
@@ -1024,8 +1026,8 @@ class MainActivity : HelperBaseActivity() {
             binding.tvServerName.isVisible = false
             binding.tvConnectedServerBottom.isVisible = false
 
-            // Подключён: показываем QR кнопку, скрываем кнопку сканирования
-            binding.btnShowQr.isVisible = true
+            // LUCEFOX: keep QR/Scan hidden in simple UI
+            binding.btnShowQr.isVisible = !LUCEFOX_SIMPLE_UI
             binding.btnScanAdd.isVisible = false
         } else {
             customEndpointCheckJob?.cancel()
@@ -1041,9 +1043,9 @@ class MainActivity : HelperBaseActivity() {
             binding.tvConnectedServerBottom.isVisible = false
             binding.ivStatusIcon.setColorFilter(grayColor)
 
-            // Отключён: скрываем QR кнопку, показываем кнопку сканирования
+            // LUCEFOX: keep QR/Scan hidden in simple UI
             binding.btnShowQr.isVisible = false
-            binding.btnScanAdd.isVisible = true
+            binding.btnScanAdd.isVisible = !LUCEFOX_SIMPLE_UI
         }
 
         if (!isSubscriptionUpdating) {
@@ -1294,12 +1296,13 @@ class MainActivity : HelperBaseActivity() {
         val isFdroid = com.kiktor.v2whitelist.BuildConfig.APPLICATION_ID.endsWith(".fdroid")
         val version = com.kiktor.v2whitelist.BuildConfig.VERSION_NAME
 
+        // LUCEFOX: point share link to LuceFox fork releases
         val apkName = if (isFdroid) {
-            "v2whitelist_${version}-fdroid_universal.apk"
+            "lucefox_${version}-fdroid_universal.apk"
         } else {
-            "v2whitelist_${version}_universal.apk"
+            "lucefox_${version}_universal.apk"
         }
-        val directUrl = "https://github.com/NullCoreDeveloper/v2whitelist/releases/download/v$version/$apkName"
+        val directUrl = "https://github.com/Licastra/LuceFoxCline/releases/download/v$version/$apkName"
         
         val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = "text/plain"

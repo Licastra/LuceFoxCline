@@ -16,10 +16,11 @@ import kotlinx.coroutines.launch
 
 class NotificationReceiver : BroadcastReceiver() {
     companion object {
-        const val ACTION_NEXT = "com.kiktor.v2whitelist.action.notification.next"
-        const val ACTION_RESUME = "com.kiktor.v2whitelist.action.notification.resume"
-        const val ACTION_STOP = "com.kiktor.v2whitelist.action.notification.stop"
-        const val ACTION_RESTART = "com.kiktor.v2whitelist.action.notification.restart"
+        // LUCEFOX: align notification actions with applicationId
+        const val ACTION_NEXT = "${AppConfig.ANG_PACKAGE}.action.notification.next"
+        const val ACTION_RESUME = "${AppConfig.ANG_PACKAGE}.action.notification.resume"
+        const val ACTION_STOP = "${AppConfig.ANG_PACKAGE}.action.notification.stop"
+        const val ACTION_RESTART = "${AppConfig.ANG_PACKAGE}.action.notification.restart"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
