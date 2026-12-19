@@ -93,17 +93,18 @@ jobs:
 
           git remote remove upstream 2>/dev/null || true
           git remote add upstream https://github.com/NullCoreDeveloper/v2whitelist.git
-          git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/upstream-${UPSTREAM_TAG}"
+          # LUCEFOX: clear checkout auth header for public upstream repo and skip auto-following upstream tags
+          git -c http.https://github.com/.extraheader= fetch --no-tags upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/upstream-${UPSTREAM_TAG}"
 
           set +e
           git merge --no-commit --no-ff "refs/tags/upstream-${UPSTREAM_TAG}"
           MERGE_EXIT=$?
           set -e
 
-          # Всегда сохраняем наши .github/workflows/* (GITHUB_TOKEN не имеет права менять workflow-файлы)
+          # Всегда сохраняем наши .github/workflows/* и docs/* (GITHUB_TOKEN не меняет workflow-файлы, а docs/ — наш лендинг)
           if [ $MERGE_EXIT -ne 0 ]; then
             CONFLICTS=$(git diff --name-only --diff-filter=U)
-            NON_WF_CONFLICTS=$(printf '%s\n' "$CONFLICTS" | grep -v '^\.github/workflows/' || true)
+            NON_WF_CONFLICTS=$(printf '%s\n' "$CONFLICTS" | grep -vE '^(\.github/workflows/|docs/)' || true)
             if [[ -n "$NON_WF_CONFLICTS" ]]; then
               echo "::error::Обнаружены конфликты при слиянии ${UPSTREAM_TAG}:"
               printf '%s\n' "$NON_WF_CONFLICTS"
@@ -169,14 +170,14 @@ jobs:
             fi
           fi
 
-          # Возвращаем .github/workflows/ в точное состояние нашего HEAD
-          git reset HEAD -- .github/workflows/ || true
-          git checkout HEAD -- .github/workflows/
-          git clean -fd -- .github/workflows/
+          # Возвращаем .github/workflows/ и docs/ в точное состояние нашего HEAD
+          git reset HEAD -- .github/workflows/ docs/ || true
+          git checkout HEAD -- .github/workflows/ docs/
+          git clean -fd -- .github/workflows/ docs/
 
           # Проверяем, что не осталось неразрешённых файлов
           if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
-            echo "::error::Остались неразрешённые конфликты после восстановления .github/workflows/"
+            echo "::error::Остались неразрешённые конфликты после восстановления .github/workflows/ и docs/"
             git merge --abort || true
             exit 1
           fi
