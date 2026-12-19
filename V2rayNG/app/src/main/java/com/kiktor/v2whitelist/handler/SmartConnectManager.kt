@@ -1,7 +1,11 @@
 package com.kiktor.v2whitelist.handler
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.kiktor.v2whitelist.handler.GeekModeLogger
 import com.kiktor.v2whitelist.AppConfig
 import com.kiktor.v2whitelist.dto.ProfileItem
@@ -14,9 +18,11 @@ import com.kiktor.v2whitelist.handler.V2rayConfigManager
 import com.kiktor.v2whitelist.handler.V2RayNativeManager
 import com.kiktor.v2whitelist.handler.V2RayServiceManager
 import com.kiktor.v2whitelist.util.MessageUtil
+import com.kiktor.v2whitelist.util.Utils
 import com.kiktor.v2whitelist.R
 import com.kiktor.v2whitelist.core.model.NetworkBindingRule
 import com.kiktor.v2whitelist.ui.LocationFilterActivity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -92,8 +98,35 @@ class ScanningStateHolder {
 }
 
 object SmartConnectManager {
+    private const val PREF_SERVER_SWITCH_COOLDOWN = "pref_server_switch_cooldown"
+
     val isScanning = ScanningStateHolder()
     private val vipFailCounters = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    val switchCooldown = com.kiktor.v2whitelist.core.domain.failover.ServerSwitchCooldown(
+        readExternalSnapshot = {
+            runCatching {
+                com.kiktor.v2whitelist.core.domain.failover.ServerSwitchCooldown.decodeSnapshot(
+                    MmkvManager.decodeSettingsString(PREF_SERVER_SWITCH_COOLDOWN)
+                )
+            }.getOrDefault(emptyMap())
+        },
+        writeExternalSnapshot = { snapshot ->
+            runCatching {
+                MmkvManager.encodeSettings(
+                    PREF_SERVER_SWITCH_COOLDOWN,
+                    com.kiktor.v2whitelist.core.domain.failover.ServerSwitchCooldown.encodeSnapshot(snapshot)
+                )
+            }
+        }
+    )
+
+    suspend fun markServerFailed(guid: String) {
+        if (guid.isBlank()) return
+        switchCooldown.markFailure(guid)
+        vipFailCounters.remove(guid)
+        runCatching { MmkvManager.removeVipServer(guid) }
+    }
 
     private fun sendStatus(context: Context, status: String) {
         isScanning.touch()
@@ -120,7 +153,8 @@ object SmartConnectManager {
     fun filterServerPairs(
         candidates: List<Pair<String, ProfileItem>>, 
         excludeGuid: String? = null,
-        filterByScenario: Boolean = true
+        filterByScenario: Boolean = true,
+        overrideInternetStatus: Int? = null
     ): List<Pair<String, ProfileItem>> {
         val disabledSubIds = loadCustomSubs().filter { !it.enabled }.map { "custom_sub_${it.id}" }.toSet()
         
@@ -138,7 +172,7 @@ object SmartConnectManager {
 
         val scenario = SubscriptionHelper.getCurrentScenario()
 
-        val internetStatus = NetworkManager.checkInternetStatus()
+        val internetStatus = overrideInternetStatus ?: NetworkManager.checkInternetStatus()
         val subScenariosMap = SubscriptionHelper.getSubScenariosMap()
 
         val config = com.kiktor.v2whitelist.core.domain.selector.SmartServerFilterConfig(
@@ -157,14 +191,19 @@ object SmartConnectManager {
         return com.kiktor.v2whitelist.core.domain.selector.SmartServerSelector.filterServerPairs(candidates, config)
     }
 
-    fun filterServers(allServers: List<String>, excludeGuid: String? = null, filterByScenario: Boolean = true): List<Pair<String, ProfileItem>> {
+    fun filterServers(
+        allServers: List<String>,
+        excludeGuid: String? = null,
+        filterByScenario: Boolean = true,
+        overrideInternetStatus: Int? = null
+    ): List<Pair<String, ProfileItem>> {
         val candidates = allServers.mapNotNull { guid ->
             val profile = MmkvManager.decodeServerConfig(guid)
             if (profile != null && !com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(profile.subscriptionId)) {
                 guid to profile
             } else null
         }
-        return filterServerPairs(candidates, excludeGuid, filterByScenario)
+        return filterServerPairs(candidates, excludeGuid, filterByScenario, overrideInternetStatus)
     }
 
     /**
@@ -216,11 +255,21 @@ object SmartConnectManager {
     /**
      * Быстрый путь (Fast Path): проверяем серверы из Топ-кэша.
      */
-    private suspend fun checkVipCacheAndConnect(context: Context, isStartup: Boolean = false, excludeGuid: String? = null): Boolean {
+    private suspend fun checkVipCacheAndConnect(
+        context: Context,
+        isStartup: Boolean = false,
+        excludeGuid: String? = null,
+        networkContext: com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext? = null,
+        internetStatus: Int? = null,
+        useSwitchCooldown: Boolean = false,
+        allowCooledFallback: Boolean = true
+    ): Boolean {
         val vipGuids = MmkvManager.getVipCache()
         if (vipGuids.isEmpty()) return false
 
-        GeekModeLogger.log("SmartConnect", "Top Cache: checking ${vipGuids.size} servers")
+        val resolvedCtx = networkContext ?: AndroidEsapManager.resolveNetworkContext(internetStatus)
+        val resolvedNetStatus = internetStatus ?: if (resolvedCtx == com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext.WHITELIST) 1 else 0
+        GeekModeLogger.log("SmartConnect", "Top Cache: checking ${vipGuids.size} servers (esap=$resolvedCtx)")
         
         val vipCandidates = mutableListOf<Pair<String, ProfileItem>>()
         val invalidGuids = mutableListOf<String>()
@@ -235,7 +284,25 @@ object SmartConnectManager {
         
         invalidGuids.forEach { MmkvManager.removeVipServer(it) }
         
-        val filteredVipCandidates = filterServerPairs(vipCandidates, excludeGuid = excludeGuid)
+        val rawFilteredVip = filterServerPairs(
+            vipCandidates,
+            excludeGuid = excludeGuid,
+            overrideInternetStatus = resolvedNetStatus
+        )
+        val filteredVipCandidates = if (useSwitchCooldown) {
+            val (freshVip, cooledVip) = switchCooldown.partitionWithFallback(
+                candidates = rawFilteredVip,
+                guidSelector = { it.first },
+                hardExcludeGuids = setOfNotNull(excludeGuid)
+            )
+            when {
+                freshVip.isNotEmpty() -> freshVip
+                allowCooledFallback -> cooledVip
+                else -> emptyList()
+            }
+        } else {
+            rawFilteredVip
+        }
         if (filteredVipCandidates.isEmpty()) {
             GeekModeLogger.log("SmartConnect", "Top Cache: no Top servers match current filters")
             return false
@@ -249,9 +316,11 @@ object SmartConnectManager {
                 context = context,
                 servers = filteredVipCandidates,
                 isStartup = isStartup,
-                internetStatus = 0,
+                internetStatus = resolvedNetStatus,
                 sendStatus = { status -> sendStatus(context, status) },
-                connectToBest = { best, startup -> connectToBest(context, best, startup, isFromVipCache = true) },
+                connectToBest = { best, startup ->
+                    connectToBest(context, best, startup, isFromVipCache = true, networkContext = resolvedCtx)
+                },
                 showInitStatus = false,
                 showNoServersStatus = false,
                 cacheLeftovers = false,
@@ -287,7 +356,7 @@ object SmartConnectManager {
             for (candidate in validResults) {
                 if (NodeTesterManager.verifyProfile(context, candidate.first)) {
                     vipFailCounters[candidate.first] = 0
-                    connectToBest(context, candidate, isStartup, isFromVipCache = true)
+                    connectToBest(context, candidate, isStartup, isFromVipCache = true, networkContext = resolvedCtx)
                     val leftovers = validResults.filter { it.first != candidate.first }
                     if (leftovers.isNotEmpty()) {
                         NodeTesterManager.verifyAndCacheLeftovers(context.applicationContext, leftovers)
@@ -301,7 +370,7 @@ object SmartConnectManager {
             val candidate = validResults.firstOrNull()
             if (candidate != null) {
                 vipFailCounters[candidate.first] = 0
-                connectToBest(context, candidate, isStartup, isFromVipCache = true)
+                connectToBest(context, candidate, isStartup, isFromVipCache = true, networkContext = resolvedCtx)
                 val leftovers = validResults.filter { it.first != candidate.first }
                 if (leftovers.isNotEmpty()) {
                     NodeTesterManager.verifyAndCacheLeftovers(context.applicationContext, leftovers)
@@ -316,8 +385,29 @@ object SmartConnectManager {
 
     
 
-    private suspend fun connectToBest(context: Context, best: Triple<String, ProfileItem, Long>, isStartup: Boolean = false, isFromVipCache: Boolean = false) {
+    private suspend fun connectToBest(
+        context: Context,
+        best: Triple<String, ProfileItem, Long>,
+        isStartup: Boolean = false,
+        isFromVipCache: Boolean = false,
+        networkContext: com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext = AndroidEsapManager.resolveNetworkContext()
+    ) {
         val subId = best.second.subscriptionId
+        val esapCtx = networkContext
+        val esapMode = AndroidEsapManager.resolveCurrentMode()
+        val svcCount = if (esapMode == com.kiktor.v2whitelist.core.domain.esap.EsapMode.SERVICES) {
+            ServiceCheckManager.loadServices().count { it.enabled }
+        } else 0
+        AndroidEsapManager.recordSmartConnectCandidate(
+            guid = best.first,
+            profile = best.second,
+            alive = true,
+            latencyMs = best.third,
+            isExitNode = esapMode == com.kiktor.v2whitelist.core.domain.esap.EsapMode.EXIT_NODE,
+            serviceCount = svcCount
+        )
+        AndroidEsapManager.flushSmartConnectReport(context, esapCtx, esapMode)
+
         val subName = if (subId.isNotEmpty()) MmkvManager.decodeSubscription(subId)?.remarks?.takeIf { it.isNotBlank() } else null
         val subSuffix = if (subName != null) " [$subName]" else ""
         val displayName = "${best.second.remarks}$subSuffix"
@@ -338,7 +428,7 @@ object SmartConnectManager {
         isScanning.set(false)
         NotificationManager.cancelScanningNotification(context)
 
-        val isRunning = V2RayServiceManager.isRunning()
+        val isRunning = V2RayServiceManager.isRunning() || V2RayServiceManager.isKillswitchHoldActive()
         if (isRunning) {
             MessageUtil.sendMsg2Service(context, AppConfig.MSG_STATE_SWITCH_SERVER, "")
         } else {
@@ -376,6 +466,7 @@ object SmartConnectManager {
                                     "SmartConnect",
                                     "VPN активен: запуск отложенного фонового обновления подписок через SubscriptionUpdaterWorker"
                                 )
+                                SubscriptionHelper.syncRemoteDefaultsIfDue(context.applicationContext)
                                 com.kiktor.v2whitelist.service.SubscriptionUpdaterWorker.runOnce(context.applicationContext)
                             } catch (e: Exception) {
                                 GeekModeLogger.log("SmartConnect", "smartConnect: deferred worker trigger failed: $e")
@@ -398,6 +489,8 @@ object SmartConnectManager {
         val testingMsg = context.getString(R.string.status_testing_servers)
         NotificationManager.showScanningNotification(context, testingMsg)
         sendStatus(context, testingMsg)
+        var activeEsapCtx = AndroidEsapManager.resolveNetworkContext()
+        var activeEsapMode = AndroidEsapManager.resolveCurrentMode()
         try {
             PersonalServersManager.sanitizeExitNode()
             // Ждем появления интернета (dzen.ru) перед тем, как трогать кэш и удалять мертвые серверы
@@ -463,17 +556,20 @@ object SmartConnectManager {
                 }
             }
 
+            // Проверяем состояние интернета до VIP-кэша, чтобы и Fast Path знал актуальный БС/ЧС контекст
+            val internetStatus = NetworkManager.checkInternetStatus()
+            val esapCtx = AndroidEsapManager.resolveNetworkContext(internetStatus)
+            val esapMode = AndroidEsapManager.resolveCurrentMode()
+            activeEsapCtx = esapCtx
+            activeEsapMode = esapMode
+
             // ── Быстрый путь: кэш проверенных VIP-серверов ──────────────────────────────
-            if (checkVipCacheAndConnect(context, isStartup = true)) {
+            if (checkVipCacheAndConnect(context, isStartup = true, networkContext = esapCtx, internetStatus = internetStatus)) {
                 NotificationManager.cancelFailoverNotification()
                 return@withContext true
             }
 
             // ── Полный SmartConnect ────────────────────────────────────────────────
-
-
-            // Проверяем состояние интернета и запоминаем — чтобы не перезаписать в цикле
-            val internetStatus = NetworkManager.checkInternetStatus()
             when (internetStatus) {
                 0 -> {
                     GeekModeLogger.log("SmartConnect", "SmartConnect: internet is available")
@@ -491,7 +587,13 @@ object SmartConnectManager {
 
             SubscriptionHelper.checkAndSetupSubscription(context)
             val allServers = MmkvManager.decodeServerList()
-            val filteredServers = filterServers(allServers).shuffled()
+            AndroidEsapManager.startSmartConnectBatch()
+            val filteredServers = AndroidEsapManager.rankCandidates(
+                context = context,
+                candidates = filterServers(allServers, overrideInternetStatus = internetStatus),
+                networkContext = esapCtx,
+                mode = esapMode
+            )
 
             if (filteredServers.isEmpty()) {
                 GeekModeLogger.log("SmartConnect", "No servers found in hardcoded subscription")
@@ -506,7 +608,7 @@ object SmartConnectManager {
                     isStartup = true,
                     internetStatus = internetStatus,
                     sendStatus = { status -> sendStatus(context, status) },
-                    connectToBest = { candidate, startup -> connectToBest(context, candidate, startup) }
+                    connectToBest = { candidate, startup -> connectToBest(context, candidate, startup, networkContext = esapCtx) }
                 )
                 if (v2wSuccess) {
                     return@withContext true
@@ -540,6 +642,14 @@ object SmartConnectManager {
                             best = candidate
                             break
                         } else {
+                            val outcome = AndroidEsapManager.consumeVerifyOutcome(candidate.first)
+                            AndroidEsapManager.recordSmartConnectCandidate(
+                                guid = candidate.first,
+                                profile = candidate.second,
+                                alive = outcome?.first ?: false,
+                                latencyMs = outcome?.second ?: candidate.third.takeIf { it < Long.MAX_VALUE },
+                                isExitNode = esapMode == com.kiktor.v2whitelist.core.domain.esap.EsapMode.EXIT_NODE
+                            )
                             if (internetStatus == 0) {
                                 sendStatus(context, context.getString(R.string.status_profile_check_failed))
                             }
@@ -560,7 +670,7 @@ object SmartConnectManager {
             }
 
             if (best != null) {
-                connectToBest(context, best, isStartup = true)
+                connectToBest(context, best, isStartup = true, networkContext = esapCtx)
                 NotificationManager.cancelFailoverNotification()
                 return@withContext true
             }
@@ -583,6 +693,7 @@ object SmartConnectManager {
             sendStatus(context, context.getString(R.string.status_no_servers))
             return@withContext false
         } finally {
+            AndroidEsapManager.flushSmartConnectReport(context, activeEsapCtx, activeEsapMode)
             isScanning.set(false)
             NotificationManager.cancelScanningNotification(context)
         }
@@ -591,24 +702,66 @@ object SmartConnectManager {
     /**
      * Switches to the next best server.
      */
-    suspend fun switchServer(context: Context): Boolean = withContext(Dispatchers.IO) {
+    suspend fun switchServer(
+        context: Context,
+        networkContext: com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext? = null,
+        isFailover: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
         if (!isScanning.compareAndSet(false, true)) {
             GeekModeLogger.log("SmartConnect", "switchServer: already scanning, ignoring duplicate call")
             return@withContext false
         }
         val switchingMsg = context.getString(R.string.status_switching_server)
-        NotificationManager.showScanningNotification(context, switchingMsg)
-        sendStatus(context, switchingMsg)
+        var activeEsapCtx = AndroidEsapManager.resolveNetworkContext()
+        var activeEsapMode = AndroidEsapManager.resolveCurrentMode()
         try {
             PersonalServersManager.sanitizeExitNode()
             val currentGuid = MmkvManager.getSelectServer()
             val currentProfile = currentGuid?.let { MmkvManager.decodeServerConfig(it) }
             val isCurrentPersonal = currentProfile != null && com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(currentProfile.subscriptionId)
 
-            // Останавливаем активный VPN перед поиском следующего сервера, чтобы трафик сканирования
-            // не уходил в текущий туннель и не блокировался мёртвым/перегруженным соединением.
-            if (V2RayServiceManager.isRunning()) {
-                GeekModeLogger.log("SmartConnect", "switchServer: stopping active VPN before scanning to prevent routing scan traffic through VPN")
+            if (!isCurrentPersonal && AndroidMultiTunnelManager.isActive()) {
+                val instantSlot = AndroidMultiTunnelManager.tryInstantFailover(if (isFailover) "failover" else "manual_switch")
+                if (instantSlot != null) {
+                    GeekModeLogger.log("MultiTunnel", "Manual instant switch -> ${instantSlot.chainTag} (${instantSlot.serverRemarks})")
+                    AndroidEsapManager.onSessionEnded(context, endedByFailure = isFailover)
+                    sendStatus(context, context.getString(R.string.status_connecting_to, instantSlot.serverRemarks))
+                    V2RayServiceManager.updateActiveServerForMultiTunnel(instantSlot.serverGuid)
+                    NotificationManager.cancelFailoverNotification()
+                    return@withContext true
+                }
+            } else if (!isCurrentPersonal && V2RayServiceManager.isRunning() && AndroidMultiTunnelManager.hasReadyStandbyCrossProcess()) {
+                val switchedViaIpc = requestMultiTunnelSwitchViaIpc(context)
+                if (switchedViaIpc) {
+                    val newGuid = MmkvManager.getSelectServer()
+                    val newRemarks = newGuid?.let { MmkvManager.decodeServerConfig(it)?.remarks }.orEmpty()
+                    GeekModeLogger.log("MultiTunnel", "Manual IPC instant switch succeeded -> $newRemarks")
+                    if (newRemarks.isNotBlank()) {
+                        sendStatus(context, context.getString(R.string.status_connecting_to, newRemarks))
+                    }
+                    NotificationManager.cancelFailoverNotification()
+                    return@withContext true
+                }
+            }
+
+            if (!isCurrentPersonal && !currentGuid.isNullOrBlank()) {
+                if (isFailover) {
+                    markServerFailed(currentGuid)
+                } else {
+                    switchCooldown.markManualSwitch(currentGuid)
+                }
+            }
+
+            NotificationManager.showScanningNotification(context, switchingMsg)
+            sendStatus(context, switchingMsg)
+
+            // В обычном режиме само приложение уже исключено через addDisallowedApplication(selfPackageName),
+            // поэтому сканируем в фоне без остановки активного VPN (hot-swap после выбора нового узла).
+            // Останавливаем VPN до сканирования только при Android Lockdown без Killswitch.
+            val isLockdown = MmkvManager.decodeSettingsBool(AppConfig.PREF_VPN_LOCKDOWN_ACTIVE, false)
+            val isKillswitch = MmkvManager.decodeSettingsBool(AppConfig.PREF_VPN_KILLSWITCH, false)
+            if (isLockdown && !isKillswitch && V2RayServiceManager.isRunning()) {
+                GeekModeLogger.log("SmartConnect", "switchServer: stopping Lockdown VPN before scanning")
                 V2RayServiceManager.stopVService(context.applicationContext)
                 delay(300L)
             }
@@ -686,74 +839,136 @@ object SmartConnectManager {
             }
 
             val allServers = MmkvManager.decodeServerList()
-            val filteredServers = filterServers(allServers, excludeGuid = currentGuid).shuffled()
+            val esapCtx = when {
+                networkContext != null -> {
+                    AndroidEsapManager.setNetworkContext(networkContext)
+                    networkContext
+                }
+                V2RayServiceManager.isRunning() -> {
+                    val physicalState = SmartFailoverManager.arbitratePhysicalNetwork(context)
+                    AndroidEsapManager.resolveFromPhysicalState(physicalState)
+                }
+                else -> {
+                    val switchInternetStatus = NetworkManager.checkInternetStatus()
+                    AndroidEsapManager.resolveNetworkContext(switchInternetStatus)
+                }
+            }
+            val switchInternetStatus = if (esapCtx == com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext.WHITELIST) 1 else 0
+            val esapMode = AndroidEsapManager.resolveCurrentMode()
+            activeEsapCtx = esapCtx
+            activeEsapMode = esapMode
+            AndroidEsapManager.startSmartConnectBatch()
+            val filteredServers = AndroidEsapManager.rankCandidates(
+                context = context,
+                candidates = filterServers(allServers, excludeGuid = currentGuid, overrideInternetStatus = switchInternetStatus),
+                networkContext = esapCtx,
+                mode = esapMode
+            )
 
             if (filteredServers.isEmpty()) {
                 return@withContext false
             }
 
-            // ── Быстрый путь: Топ-кэш (Auto Failover) ──────────────────────────────
-            if (checkVipCacheAndConnect(context, isStartup = false, excludeGuid = currentGuid)) {
+            val (freshCandidates, cooledCandidates) = switchCooldown.partitionWithFallback(
+                candidates = filteredServers,
+                guidSelector = { it.first },
+                hardExcludeGuids = setOfNotNull(currentGuid)
+            )
+            val orderedPools = buildList {
+                if (freshCandidates.isNotEmpty()) add(freshCandidates)
+                if (cooledCandidates.isNotEmpty()) add(cooledCandidates)
+            }
+
+            // ── Быстрый путь: Топ-кэш (Auto Failover), сначала без серверов в cooldown ───
+            if (checkVipCacheAndConnect(
+                    context = context,
+                    isStartup = false,
+                    excludeGuid = currentGuid,
+                    networkContext = esapCtx,
+                    internetStatus = switchInternetStatus,
+                    useSwitchCooldown = true,
+                    allowCooledFallback = false
+                )
+            ) {
                 NotificationManager.cancelFailoverNotification()
                 return@withContext true
             }
 
-            if (MmkvManager.isV2wCoreEnabled()) {
-                val v2wSuccess = V2WScannerEngine.runV2WCoreScan(
-                    context,
-                    filteredServers,
-                    isStartup = false,
-                    sendStatus = { status -> sendStatus(context, status) },
-                    connectToBest = { candidate, startup -> connectToBest(context, candidate, startup) }
-                )
-                if (v2wSuccess) {
-                    return@withContext true
+            for ((poolIdx, pool) in orderedPools.withIndex()) {
+                if (poolIdx > 0) {
+                    GeekModeLogger.log(
+                        "SmartConnect",
+                        "switchServer: свежие кандидаты не подошли, пробуем ${pool.size} охлаждённых серверов"
+                    )
                 }
-                if (!MmkvManager.isV2wFallbackEnabled()) {
-                    return@withContext false
-                }
-                GeekModeLogger.log("SmartConnect", "v2w-core found no working servers in switchToNextServer, falling back to classic scanner")
-                sendStatus(context, context.getString(R.string.status_v2w_fallback_to_classic))
-                delay(1000)
-            }
 
-            sendStatus(context, context.getString(R.string.status_switching_server))
-
-            val chunkedServers = buildProportionalChunks(filteredServers)
-            var nextBest: Triple<String, ProfileItem, Long>? = null
-            val profileCheckEnabled = MmkvManager.decodeSettingsBool(AppConfig.PREF_PROFILE_CHECK_ENABLED, true)
-
-            for ((index, chunk) in chunkedServers.withIndex()) {
-                GeekModeLogger.log("SmartConnect", "Switching server: testing chunk ${index + 1}/${chunkedServers.size} (${chunk.size} servers)")
-                sendStatus(context, context.getString(R.string.status_testing_servers))
-
-                val results = NodeTesterManager.testServers(context, chunk)
-
-                if (profileCheckEnabled) {
-                    for (candidate in results.filter { it.third < Long.MAX_VALUE }) {
-                        if (NodeTesterManager.verifyProfile(context, candidate.first)) {
-                            nextBest = candidate
-                            break
-                        }
+                if (MmkvManager.isV2wCoreEnabled()) {
+                    val v2wSuccess = V2WScannerEngine.runV2WCoreScan(
+                        context,
+                        pool,
+                        isStartup = false,
+                        internetStatus = switchInternetStatus,
+                        sendStatus = { status -> sendStatus(context, status) },
+                        connectToBest = { candidate, startup -> connectToBest(context, candidate, startup, networkContext = esapCtx) }
+                    )
+                    if (v2wSuccess) {
+                        return@withContext true
                     }
-                } else {
-                    nextBest = results.firstOrNull { it.third < Long.MAX_VALUE }
+                    if (!MmkvManager.isV2wFallbackEnabled()) {
+                        continue
+                    }
+                    GeekModeLogger.log("SmartConnect", "v2w-core found no working servers in switchToNextServer, falling back to classic scanner")
+                    sendStatus(context, context.getString(R.string.status_v2w_fallback_to_classic))
+                    delay(1000)
+                }
+
+                sendStatus(context, context.getString(R.string.status_switching_server))
+
+                val chunkedServers = buildProportionalChunks(pool)
+                var nextBest: Triple<String, ProfileItem, Long>? = null
+                val profileCheckEnabled = MmkvManager.decodeSettingsBool(AppConfig.PREF_PROFILE_CHECK_ENABLED, true)
+
+                for ((index, chunk) in chunkedServers.withIndex()) {
+                    GeekModeLogger.log("SmartConnect", "Switching server: testing chunk ${index + 1}/${chunkedServers.size} (${chunk.size} servers)")
+                    sendStatus(context, context.getString(R.string.status_testing_servers))
+
+                    val results = NodeTesterManager.testServers(context, chunk)
+
+                    if (profileCheckEnabled) {
+                        for (candidate in results.filter { it.third < Long.MAX_VALUE }) {
+                            if (NodeTesterManager.verifyProfile(context, candidate.first)) {
+                                nextBest = candidate
+                                break
+                            } else {
+                                val outcome = AndroidEsapManager.consumeVerifyOutcome(candidate.first)
+                                AndroidEsapManager.recordSmartConnectCandidate(
+                                    guid = candidate.first,
+                                    profile = candidate.second,
+                                    alive = outcome?.first ?: false,
+                                    latencyMs = outcome?.second ?: candidate.third.takeIf { it < Long.MAX_VALUE },
+                                    isExitNode = esapMode == com.kiktor.v2whitelist.core.domain.esap.EsapMode.EXIT_NODE
+                                )
+                            }
+                        }
+                    } else {
+                        nextBest = results.firstOrNull { it.third < Long.MAX_VALUE }
+                    }
+
+                    if (nextBest != null) {
+                        val leftovers = results.filter { it.first != nextBest.first && it.third < Long.MAX_VALUE }
+                        if (leftovers.isNotEmpty()) {
+                            NodeTesterManager.verifyAndCacheLeftovers(context.applicationContext, leftovers)
+                        }
+                        break
+                    }
+                    GeekModeLogger.log("SmartConnect", "No working server found in chunk ${index + 1}, moving to next chunk...")
                 }
 
                 if (nextBest != null) {
-                    val leftovers = results.filter { it.first != nextBest.first && it.third < Long.MAX_VALUE }
-                    if (leftovers.isNotEmpty()) {
-                        NodeTesterManager.verifyAndCacheLeftovers(context.applicationContext, leftovers)
-                    }
-                    break
+                    connectToBest(context, nextBest, isStartup = false, networkContext = esapCtx)
+                    NotificationManager.cancelFailoverNotification()
+                    return@withContext true
                 }
-                GeekModeLogger.log("SmartConnect", "No working server found in chunk ${index + 1}, moving to next chunk...")
-            }
-
-            if (nextBest != null) {
-                connectToBest(context, nextBest, isStartup = false)
-                NotificationManager.cancelFailoverNotification()
-                return@withContext true
             }
 
             val customEndpointEnabled = MmkvManager.decodeSettingsBool(AppConfig.PREF_CUSTOM_ENDPOINT_ENABLED, false)
@@ -774,8 +989,37 @@ object SmartConnectManager {
             sendStatus(context, context.getString(R.string.status_no_servers))
             return@withContext false
         } finally {
+            AndroidEsapManager.flushSmartConnectReport(context, activeEsapCtx, activeEsapMode)
             isScanning.set(false)
             NotificationManager.cancelScanningNotification(context)
+        }
+    }
+
+    private suspend fun requestMultiTunnelSwitchViaIpc(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val deferred = CompletableDeferred<Boolean>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.getIntExtra("key", 0)) {
+                    AppConfig.MSG_STATE_START_SUCCESS -> deferred.complete(true)
+                    AppConfig.MSG_MULTI_TUNNEL_SWITCH_FAILED -> deferred.complete(false)
+                }
+            }
+        }
+        return try {
+            ContextCompat.registerReceiver(
+                appCtx,
+                receiver,
+                IntentFilter(AppConfig.BROADCAST_ACTION_ACTIVITY),
+                Utils.receiverFlags()
+            )
+            MessageUtil.sendMsg2Service(appCtx, AppConfig.MSG_MULTI_TUNNEL_SWITCH, "")
+            withTimeoutOrNull(2000L) { deferred.await() } ?: false
+        } catch (e: Exception) {
+            Log.w(AppConfig.TAG, "requestMultiTunnelSwitchViaIpc failed: ${e.message}")
+            false
+        } finally {
+            runCatching { appCtx.unregisterReceiver(receiver) }
         }
     }
 

@@ -1,5 +1,14 @@
 package com.kiktor.v2whitelist.desktop.state
 
+import com.kiktor.v2whitelist.core.config.xray.XrayGeneratorOptions
+import com.kiktor.v2whitelist.core.domain.esap.EsapMode
+import com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext
+import com.kiktor.v2whitelist.core.domain.esap.EsapStoreState
+import com.kiktor.v2whitelist.core.domain.multitunnel.MultiTunnelConfig
+import com.kiktor.v2whitelist.core.domain.multitunnel.MultiTunnelConstants
+import com.kiktor.v2whitelist.core.domain.multitunnel.MultiTunnelCoordinator
+import com.kiktor.v2whitelist.core.domain.multitunnel.MultiTunnelSnapshot
+import com.kiktor.v2whitelist.core.domain.multitunnel.StandbyCandidateFinder
 import com.kiktor.v2whitelist.core.domain.network.NetworkStatusChecker
 import com.kiktor.v2whitelist.core.domain.ping.NodePingTester
 import com.kiktor.v2whitelist.core.domain.security.BackupSecurityPolicy
@@ -36,9 +45,11 @@ import com.kiktor.v2whitelist.desktop.engine.AppSplitMode
 import com.kiktor.v2whitelist.desktop.engine.AppSplitTunnelingConfig
 import com.kiktor.v2whitelist.desktop.engine.DesktopBinaryResolver
 import com.kiktor.v2whitelist.desktop.engine.DesktopCoreState
+import com.kiktor.v2whitelist.desktop.engine.DesktopEsapManager
 import com.kiktor.v2whitelist.desktop.engine.DesktopFullScanManager
 import com.kiktor.v2whitelist.desktop.engine.DesktopFullScanMode
 import com.kiktor.v2whitelist.desktop.engine.DesktopFullScanUiState
+import com.kiktor.v2whitelist.desktop.engine.DesktopMultiTunnelBridge
 import com.kiktor.v2whitelist.desktop.engine.DesktopProfileVerifier
 import com.kiktor.v2whitelist.desktop.engine.DesktopProxyManager
 import com.kiktor.v2whitelist.desktop.engine.DesktopServerListUiState
@@ -74,6 +85,7 @@ enum class DesktopTab {
     MAIN,
     SERVERS,
     SUBSCRIPTIONS,
+    ESAP,
     GEEK_MODE,
     APPEARANCE,
     SETTINGS
@@ -234,7 +246,7 @@ class DesktopAppState(
     val socksPort = MutableStateFlow(settingsRepo.getSocksPort())
 
     val isSystemProxyActive = MutableStateFlow(DesktopProxyManager.isSystemProxyEnabled())
-    val autoEnableSystemProxy = MutableStateFlow(settingsRepo.getBoolean("auto_enable_system_proxy", false))
+    val autoEnableSystemProxy = MutableStateFlow(settingsRepo.getBoolean("auto_enable_system_proxy", true))
     val allowLan = MutableStateFlow(settingsRepo.getBoolean("allow_lan", false))
     val clipboardNotice = MutableStateFlow<String?>(null)
 
@@ -383,6 +395,7 @@ class DesktopAppState(
     val smartConnectBatchSize = MutableStateFlow(settingsRepo.getInt("pref_smart_batch_size", 20))
     val verifyConcurrency = MutableStateFlow(settingsRepo.getInt("pref_verify_concurrency", 4).coerceIn(1, 10))
     val isWindowsServiceAvailable = MutableStateFlow(false)
+    val windowsServiceInfo = MutableStateFlow(com.kiktor.v2whitelist.desktop.engine.WindowsServiceInfo())
     val smartDistributionPreset = MutableStateFlow(settingsRepo.getString("pref_smart_distribution", "EQUAL"))
     val useV2WCore = MutableStateFlow(settingsRepo.getBoolean("pref_use_v2w_core", true))
     val useFallbackScanner = MutableStateFlow(settingsRepo.getBoolean("pref_use_fallback_scanner", true))
@@ -419,6 +432,13 @@ class DesktopAppState(
     val failoverDegradationThresholdKb = MutableStateFlow(settingsRepo.getInt("pref_failover_degradation_kb", 3))
     val failoverStuckDurationSeconds = MutableStateFlow(settingsRepo.getInt("pref_failover_stuck_sec", 3))
 
+    val multiTunnelEnabled = MutableStateFlow(settingsRepo.getBoolean(MultiTunnelConstants.PREF_ENABLED, false))
+    val multiTunnelCount = MutableStateFlow(
+        settingsRepo.getInt(MultiTunnelConstants.PREF_TUNNEL_COUNT, MultiTunnelConstants.MIN_TUNNEL_COUNT)
+            .coerceIn(MultiTunnelConstants.MIN_TUNNEL_COUNT, MultiTunnelConstants.MAX_TUNNEL_COUNT)
+    )
+    val multiTunnelAutoReplenish = MutableStateFlow(settingsRepo.getBoolean(MultiTunnelConstants.PREF_AUTO_REPLENISH, true))
+
     val networkCheckEnabled = MutableStateFlow(settingsRepo.getBoolean("pref_network_check_enabled", true))
     val networkCheckPrimaryDomain = MutableStateFlow(settingsRepo.getString("pref_net_check_primary", "google.com"))
     val networkCheckFallbackDomain = MutableStateFlow(settingsRepo.getString("pref_net_check_fallback", "ya.ru"))
@@ -440,6 +460,14 @@ class DesktopAppState(
 
     // Автообновление geoip.dat / geosite.dat
     val geoAutoUpdateIntervalDays = MutableStateFlow(settingsRepo.getInt("pref_geo_auto_update_days", 7).coerceIn(0, 30))
+    val geoAssetsSource = MutableStateFlow(
+        com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.normalizeSource(
+            settingsRepo.getString(
+                "pref_geo_files_sources",
+                com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.DEFAULT_GEO_SOURCE
+            )
+        )
+    )
     val geoAssetsLastUpdatedMs = MutableStateFlow(
         com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.getEffectiveLastUpdatedMillis(
             settingsRepo.getString("pref_geo_assets_last_update_ms", "").toLongOrNull() ?: 0L
@@ -465,7 +493,7 @@ class DesktopAppState(
     val localProxyLogin = MutableStateFlow(settingsRepo.getString("pref_local_proxy_login", "v2w_${UUID.randomUUID().toString().take(6)}"))
     val localProxyPassword = MutableStateFlow(settingsRepo.getString("pref_local_proxy_pass", UUID.randomUUID().toString().take(10)))
     val remoteDns = MutableStateFlow(settingsRepo.getString("pref_remote_dns", "1.1.1.1"))
-    val internalDns = MutableStateFlow(settingsRepo.getString("pref_internal_dns", "223.5.5.5"))
+    val internalDns = MutableStateFlow(settingsRepo.getString("pref_internal_dns", "77.88.8.8"))
     val dnsHosts = MutableStateFlow(settingsRepo.getString("pref_dns_hosts", ""))
 
     val muxEnabled = MutableStateFlow(settingsRepo.getBoolean("pref_mux_enabled", false))
@@ -477,14 +505,55 @@ class DesktopAppState(
     val fragmentInterval = MutableStateFlow(settingsRepo.getString("pref_fragment_interval", "10-20"))
     val fragmentPackets = MutableStateFlow(settingsRepo.getString("pref_fragment_packets", "tlshello"))
 
+    @Volatile
+    private var activeTunBindInterface: String? = null
+
+    private val isSyncingRemoteDefaults = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    val serverSwitchCooldown = com.kiktor.v2whitelist.core.domain.failover.ServerSwitchCooldown()
+
+    val esapManager = DesktopEsapManager(scope = scope)
+    val esapState: StateFlow<EsapStoreState> = esapManager.state
+
     val smartConnectManager = com.kiktor.v2whitelist.desktop.engine.DesktopSmartConnectManager(
         serverRepo = serverRepo,
         settingsRepo = settingsRepo,
         xrayRunner = xrayRunner,
         subscriptionsProvider = { _subscriptions.value },
         networkStatusProvider = { networkStatus.value },
-        scope = scope
+        bindInterfaceProvider = { if (DesktopTunManager.isTunActive) activeTunBindInterface else null },
+        scope = scope,
+        esapManager = esapManager,
+        onNetworkStatusDetected = { status ->
+            if (status != NetworkStatusChecker.STATUS_NO_INTERNET) {
+                networkStatus.value = status
+            }
+        },
+        switchCooldown = serverSwitchCooldown
     )
+
+    private val multiTunnelBridge = DesktopMultiTunnelBridge(
+        xrayRunner = xrayRunner,
+        profileProvider = { guid -> serverRepo.getServerConfig(guid) },
+        optionsProvider = { buildMultiTunnelGeneratorOptions() }
+    )
+
+    private val multiTunnelCoordinator = MultiTunnelCoordinator(
+        scope = scope,
+        bridge = multiTunnelBridge,
+        candidateFinder = StandbyCandidateFinder { excludeGuids ->
+            val found = smartConnectManager.findStandbyCandidate(excludeGuids)
+            found?.let { (guid, profile) ->
+                guid to profile.remarks.ifBlank { profile.server.orEmpty() }
+            }
+        },
+        switchCooldown = serverSwitchCooldown,
+        onSlotRemovedOnFailure = { guid, _ ->
+            serverRepo.removeVipServer(guid)
+        }
+    )
+
+    val multiTunnelSnapshot: StateFlow<MultiTunnelSnapshot> = multiTunnelCoordinator.snapshot
 
     val inspectionStore = DesktopInspectionStore(
         loadImmediately = autoCheckNetworkOnStart
@@ -522,7 +591,8 @@ class DesktopAppState(
         activeSocksPortProvider = {
             if (coreState.value == DesktopCoreState.RUNNING) socksPort.value else null
         },
-        scope = scope
+        scope = scope,
+        esapManager = esapManager
     )
 
     val fullScanState: StateFlow<DesktopFullScanUiState> = fullScanManager.scanState
@@ -534,6 +604,7 @@ class DesktopAppState(
             java.io.File(DesktopStorageManager.baseDir, "logs")
         )
         syncLoopbackProxyAuthenticator()
+        notifyEsapPrecompute()
         GeekModeLogger.log("DesktopApp", "v2whitelist Desktop инициализирован по спецификации UI ПроБел.")
 
         smartConnectManager.onStageChanged = { _, text ->
@@ -622,6 +693,7 @@ class DesktopAppState(
                         delay(10_000L)
                         if (coreState.value == DesktopCoreState.RUNNING) {
                             GeekModeLogger.log("Subscriptions", "VPN активен: запуск отложенного обновления подписок через защищённое соединение...")
+                            syncRemoteDefaultsIfDueAsync()
                             updateAllActiveSubscriptions()
                         }
                     }
@@ -640,9 +712,10 @@ class DesktopAppState(
         // Автоматическая фоновая проверка обновлений при старте и периодически (если включено)
         restartPeriodicAppUpdateCheck()
 
-        // Проверка конфликтующего ПО (Zapret / сторонние TUN/VPN) и плановое автообновление geo-баз
+        // Проверка конфликтующего ПО (Zapret / сторонние TUN/VPN) и плановое автообновление geo-баз и дефолтных подписок
         checkNetworkConflictsAsync()
         checkGeoAssetsAutoUpdateIfDue()
+        syncRemoteDefaultsIfDueAsync()
 
         // Когда VPN подключается (актуально, если GitHub недоступен напрямую при старте),
         // повторно запускаем проверку обновлений при устаревшем/неудачном последнем чеке
@@ -684,35 +757,42 @@ class DesktopAppState(
         // Проверка и тихая регистрация службы Windows (только если пользователь не удалял службу вручную)
         if (DesktopTunManager.isWindows) {
             scope.launch(Dispatchers.IO) {
-                val state = DesktopTunManager.queryServiceState()
+                var info = DesktopTunManager.inspectWindowsService()
                 val wasInstalled = settingsRepo.getBoolean("pref_service_was_installed", false)
-                if (state == null && wasInstalled && !windowsServiceDisabledByUser.value) {
+                if (info.scmState == null && wasInstalled && !windowsServiceDisabledByUser.value) {
                     // Служба была установлена ранее, но удалена пользователем (например, через sc delete)
                     windowsServiceDisabledByUser.value = true
                     settingsRepo.setBoolean("pref_windows_service_disabled", true)
                     GeekModeLogger.log("TUN", "Обнаружено внешнее удаление службы v2w-service — автоустановка отключена.")
-                } else if (state != null) {
+                } else if (info.scmState != null) {
                     settingsRepo.setBoolean("pref_service_was_installed", true)
                 }
 
-                if (!windowsServiceDisabledByUser.value && !DesktopTunManager.isServiceAvailable()) {
-                    if (state != null) {
-                        // Уже зарегистрирована (ставили заранее) — только дожидаемся/запускаем
-                        DesktopTunManager.installOrStartService()
+                if (!windowsServiceDisabledByUser.value && !info.ipcReachable) {
+                    if (info.scmState != null) {
+                        // Служба уже зарегистрирована (по требованию). Стартуем при запуске только если нужен TUN и не включена экономия/остановка при выходе.
+                        if (routingMode.value != "PROXY" && !stopServiceOnExit.value) {
+                            DesktopTunManager.installOrStartService()
+                            info = DesktopTunManager.inspectWindowsService()
+                        }
                     } else if (DesktopTunManager.isWindowsAdmin()) {
                         if (DesktopTunManager.runSilentServiceInstall()) {
                             settingsRepo.setBoolean("pref_service_was_installed", true)
+                            info = DesktopTunManager.inspectWindowsService()
                         }
                     } else if (DesktopTunManager.isInstalledDistribution() &&
-                        !settingsRepo.getBoolean("pref_service_auto_prompted", false)) {
+                        !settingsRepo.getBoolean("pref_service_auto_prompted", false)
+                    ) {
                         // Установленная (не portable) версия: один раз сами регистрируем службу (один UAC)
                         settingsRepo.setBoolean("pref_service_auto_prompted", true)
                         if (DesktopTunManager.installServiceViaUac()) {
                             settingsRepo.setBoolean("pref_service_was_installed", true)
+                            info = DesktopTunManager.inspectWindowsService()
                         }
                     }
                 }
-                isWindowsServiceAvailable.value = DesktopTunManager.isServiceAvailable()
+                windowsServiceInfo.value = info
+                isWindowsServiceAvailable.value = info.ipcReachable
             }
         }
     }
@@ -720,8 +800,20 @@ class DesktopAppState(
     fun refreshWindowsServiceStatus() {
         if (DesktopTunManager.isWindows) {
             scope.launch(Dispatchers.IO) {
-                isWindowsServiceAvailable.value = DesktopTunManager.isServiceAvailable()
+                val info = DesktopTunManager.inspectWindowsService()
+                windowsServiceInfo.value = info
+                isWindowsServiceAvailable.value = info.ipcReachable
             }
+        }
+    }
+
+    fun startWindowsService() {
+        if (!DesktopTunManager.isWindows) return
+        scope.launch(Dispatchers.IO) {
+            DesktopTunManager.startServiceIfStopped()
+            val info = DesktopTunManager.inspectWindowsService()
+            windowsServiceInfo.value = info
+            isWindowsServiceAvailable.value = info.ipcReachable
         }
     }
 
@@ -771,7 +863,7 @@ class DesktopAppState(
             emptyList()
         }
 
-        val CURRENT_DEFAULTS_VERSION = 3
+        val CURRENT_DEFAULTS_VERSION = 4
         val currentDefaultsVersion = settingsRepo.getInt("pref_defaults_version_v2", 1)
         val defaultIds = DefaultSubscriptions.PREPOPULATED_SUBS.map { it.id }.toSet()
 
@@ -781,6 +873,7 @@ class DesktopAppState(
             val allDeprecated = obsoleteDefIds + setOf(
                 "def_cid_white", "def_bywarm_rser", "def_vsevj_obwl",
                 "def_zieng2", "def_kizyak_white", "def_kizyak_white_v6", "def_kizyak_black",
+                "def_kizyak_v7", "def_kizyak_v6", "def_kizyak_v6_bl", "def_kizyak_v8",
                 "def_hiztin_gribi", "def_cyberportal_cp002", "def_cyberportal_cp035",
                 "def_cyberportal_cp006", "def_cyberportal_cp008", "def_airlink_whitelist",
                 "def_etoneya_gemini", "def_etoneya_ytm", "def_mifa_bobrik", "def_igareck_white"
@@ -790,40 +883,91 @@ class DesktopAppState(
             settingsRepo.setInt("pref_defaults_version_v2", CURRENT_DEFAULTS_VERSION)
         }
 
-        // Если список пуст, наполняем встроенными (за исключением тех, что пользователь явно удалял)
-        val initialSubs = if (currentList.isEmpty()) {
-            val defaults = DefaultSubscriptions.PREPOPULATED_SUBS.filter { !removedSet.contains(it.id) }
-            saveSubscriptionsToStorage(defaults)
-            settingsRepo.setBoolean("pref_auto_subs_synced_v3", true)
-            defaults
-        } else {
-            val existingMap = currentList.associateBy { it.id }.toMutableMap()
-            // Обновляем имена (с TG-тегами) и свойства для существующих дефолтных
-            for (defSub in DefaultSubscriptions.PREPOPULATED_SUBS) {
-                if (removedSet.contains(defSub.id)) continue
-                val existing = existingMap[defSub.id]
-                if (existing != null) {
-                    existingMap[defSub.id] = defSub.copy(
-                        enabled = existing.enabled,
-                        lastUpdated = existing.lastUpdated,
-                        lastUpdateFailed = existing.lastUpdateFailed
-                    )
-                } else {
-                    existingMap[defSub.id] = defSub
-                }
+        val cachedManifest = settingsRepo.getString("pref_remote_defaults_cache_json", "")
+            .takeIf { it.isNotBlank() }
+            ?.let { com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.parseAndValidateManifest(it) }
+        val defaultsToMerge = cachedManifest ?: DefaultSubscriptions.PREPOPULATED_SUBS
+        val mergeResult = com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.mergeSubscriptions(
+            currentSubs = currentList,
+            defaults = defaultsToMerge,
+            removedSubIds = removedSet,
+            isRemoteAuthoritative = (cachedManifest != null)
+        )
+        if (mergeResult.deletedDefaultIds.isNotEmpty()) {
+            removeServersForDeletedSubIds(mergeResult.deletedDefaultIds)
+        }
+        val initialSubs = mergeResult.subscriptions
+        if (currentList.isEmpty() || mergeResult.changed) {
+            saveSubscriptionsToStorage(initialSubs)
+            if (currentList.isEmpty()) {
+                settingsRepo.setBoolean("pref_auto_subs_synced_v3", true)
             }
-            for ((id, sub) in existingMap) {
-                val normalized = CustomSubData.normalizeScenarios(sub.targetScenarios)
-                if (normalized != sub.targetScenarios) {
-                    existingMap[id] = sub.copy(targetScenarios = normalized)
-                }
-            }
-            val merged = existingMap.values.toList()
-            saveSubscriptionsToStorage(merged)
-            merged
         }
 
         _subscriptions.value = initialSubs
+    }
+
+    private fun removeServersForDeletedSubIds(deletedIds: List<String>) {
+        if (deletedIds.isEmpty()) return
+        val deletedSet = deletedIds.toSet()
+        val toRemoveGuids = serverRepo.serversFlow.value.filter { (_, profile) ->
+            deletedSet.contains(profile.subscriptionId) ||
+                deletedSet.any { id -> profile.subscriptionId == "custom_sub_$id" }
+        }.map { it.first }
+        if (toRemoveGuids.isNotEmpty()) {
+            serverRepo.removeServers(toRemoveGuids)
+            _selectedGuid.value = serverRepo.getSelectedServerGuid()
+        }
+    }
+
+    fun syncRemoteDefaultsIfDueAsync(force: Boolean = false) {
+        if (!autoCheckNetworkOnStart && !force) return
+        val nowMs = System.currentTimeMillis()
+        val lastSyncMs = settingsRepo.getString("pref_remote_defaults_last_sync_ms", "0").toLongOrNull() ?: 0L
+        if (!force && !com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.isSyncDue(lastSyncMs, nowMs)) {
+            return
+        }
+        if (!isSyncingRemoteDefaults.compareAndSet(false, true)) return
+
+        scope.launch {
+            try {
+                val proxyPort = if (coreState.value == DesktopCoreState.RUNNING && httpPort.value > 0) {
+                    httpPort.value
+                } else {
+                    0
+                }
+                val fetched = withContext(Dispatchers.IO) {
+                    com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.fetchManifest(
+                        httpProxyHost = "127.0.0.1",
+                        httpProxyPort = proxyPort
+                    )
+                } ?: return@launch
+
+                val (rawManifest, remoteDefaults) = fetched
+                settingsRepo.setString("pref_remote_defaults_cache_json", rawManifest)
+                settingsRepo.setString("pref_remote_defaults_last_sync_ms", nowMs.toString())
+
+                val mergeResult = com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.mergeSubscriptions(
+                    currentSubs = _subscriptions.value,
+                    defaults = remoteDefaults,
+                    removedSubIds = _removedSubIds.value,
+                    isRemoteAuthoritative = true
+                )
+                if (mergeResult.changed) {
+                    _subscriptions.value = mergeResult.subscriptions
+                    saveSubscriptionsToStorage(mergeResult.subscriptions)
+                    removeServersForDeletedSubIds(mergeResult.deletedDefaultIds)
+                    GeekModeLogger.log(
+                        "Subscriptions",
+                        "Синхронизация subscriptions.json: всего=${mergeResult.subscriptions.size}, удалено=${mergeResult.deletedDefaultIds.size}"
+                    )
+                }
+            } catch (e: Exception) {
+                GeekModeLogger.log("Subscriptions", "Не удалось синхронизировать subscriptions.json: ${e.message}")
+            } finally {
+                isSyncingRemoteDefaults.set(false)
+            }
+        }
     }
 
     private fun saveSubscriptionsToStorage(subs: List<CustomSubData>) {
@@ -1044,6 +1188,9 @@ class DesktopAppState(
                 DesktopTunManager.stop(sessionSudoPassword)
             }
             connectCurrent()
+        } else if (mode == "TUN" && isSystemProxyActive.value) {
+            DesktopProxyManager.disableSystemProxy()
+            isSystemProxyActive.value = false
         }
     }
 
@@ -1217,13 +1364,45 @@ class DesktopAppState(
         val current = _subscriptions.value.toMutableList()
         val index = current.indexOfFirst { it.id == subData.id }
         if (index >= 0) {
-            current[index] = subData
+            val existing = current[index]
+            val markedModified = if (existing.id.startsWith("def_")) {
+                existing.userModified || existing.hasEditableChangesComparedTo(subData)
+            } else {
+                subData.userModified
+            }
+            current[index] = subData.copy(userModified = markedModified)
         } else {
             val newSub = if (subData.id.isBlank()) subData.copy(id = "custom_sub_${UUID.randomUUID().toString().take(8)}") else subData
             current.add(newSub)
         }
         _subscriptions.value = current
         saveSubscriptionsToStorage(current)
+    }
+
+    fun reorderPublicSubscriptions(fromIndex: Int, toIndex: Int) {
+        val all = _subscriptions.value
+        val publicSubs = all
+            .filter { !com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(it.id) }
+            .toMutableList()
+        if (fromIndex == toIndex || fromIndex !in publicSubs.indices || toIndex !in publicSubs.indices) return
+        val moved = publicSubs.removeAt(fromIndex)
+        publicSubs.add(toIndex, moved)
+        val personalSubs = all.filter {
+            com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(it.id)
+        }
+        val updated = publicSubs + personalSubs
+        _subscriptions.value = updated
+        saveSubscriptionsToStorage(updated)
+    }
+
+    fun movePublicSubscription(subId: String, delta: Int) {
+        val publicSubs = _subscriptions.value.filter {
+            !com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(it.id)
+        }
+        val fromIdx = publicSubs.indexOfFirst { it.id == subId }
+        if (fromIdx < 0) return
+        val toIdx = (fromIdx + delta).coerceIn(0, publicSubs.lastIndex)
+        reorderPublicSubscriptions(fromIdx, toIdx)
     }
 
     fun deleteSubscription(subId: String) {
@@ -1260,7 +1439,12 @@ class DesktopAppState(
         val hostOrSni = (profile.sni?.takeIf { it.isNotBlank() } ?: profile.host).orEmpty().trim().lowercase()
         val srv = profile.server.orEmpty().trim().lowercase()
         val pwd = profile.password.orEmpty().trim()
-        val key = "${profile.configType}:$srv:${profile.serverPort}:$pwd:$hostOrSni"
+        val prefix = if (com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(profile.subscriptionId)) {
+            "personal:${profile.subscriptionId}:"
+        } else {
+            ""
+        }
+        val key = "$prefix${profile.configType}:$srv:${profile.serverPort}:$pwd:$hostOrSni"
         return try {
             val md = java.security.MessageDigest.getInstance("MD5")
             val digest = md.digest(key.toByteArray(Charsets.UTF_8))
@@ -1635,6 +1819,7 @@ class DesktopAppState(
                     inspectionStore.flushToDisk()
                     GeekModeLogger.log("Subscriptions", "Пакетное сохранение (${pendingBatches.size} подписок) завершено, устранено дубликатов: $removed")
                     _selectedGuid.value = serverRepo.getSelectedServerGuid()
+                    notifyEsapPrecompute()
                 }
             } catch (e: Exception) {
                 GeekModeLogger.log("Subscriptions", "Критический сбой обновления: ${e.message}")
@@ -1778,6 +1963,7 @@ class DesktopAppState(
                     }
                     _subscriptions.value = updatedSubsList
                     saveSubscriptionsToStorage(updatedSubsList)
+                    notifyEsapPrecompute()
                     GeekModeLogger.log("Subscriptions", "${targetSub.name}: успешно обновлена, получено +${parsed.size} узлов")
                     onComplete?.invoke(true, parsed.size)
                 } else {
@@ -1801,22 +1987,56 @@ class DesktopAppState(
         }
     }
 
+    private suspend fun detectAndUpdatePhysicalNetworkStatus(
+        timeoutMs: Long = 1800L,
+        allowNoInternet: Boolean = false
+    ) {
+        if (!networkCheckEnabled.value) {
+            networkStatus.value = NetworkStatusChecker.STATUS_FULL_INTERNET
+            return
+        }
+        if (DesktopTunManager.isTunActive) return
+        val client = NetworkStatusChecker.createCheckClient(timeoutMs = timeoutMs)
+        try {
+            val status = withContext(Dispatchers.IO) {
+                val ya = async {
+                    NetworkStatusChecker.checkHttpAccess(
+                        client,
+                        "https://${networkCheckFallbackDomain.value.trim().ifBlank { "ya.ru" }}"
+                    )
+                }
+                val google = async {
+                    NetworkStatusChecker.checkHttpAccess(
+                        client,
+                        "https://${networkCheckPrimaryDomain.value.trim().ifBlank { "google.com" }}"
+                    )
+                }
+                val yaOk = ya.await()
+                val googleOk = google.await()
+                when {
+                    yaOk && googleOk -> NetworkStatusChecker.STATUS_FULL_INTERNET
+                    yaOk && !googleOk -> NetworkStatusChecker.STATUS_WHITELIST_ONLY
+                    else -> NetworkStatusChecker.STATUS_NO_INTERNET
+                }
+            }
+            if (allowNoInternet || status != NetworkStatusChecker.STATUS_NO_INTERNET) {
+                networkStatus.value = status
+            }
+        } finally {
+            client.close()
+        }
+    }
+
     fun checkNetworkStatus() {
         if (isCheckingNetwork.value) return
         scope.launch {
             isCheckingNetwork.value = true
             try {
-                val client = NetworkStatusChecker.createCheckClient(timeoutMs = 3000L)
-                val ya = NetworkStatusChecker.checkHttpAccess(client, "https://${networkCheckFallbackDomain.value.trim().ifBlank { "ya.ru" }}")
-                val google = NetworkStatusChecker.checkHttpAccess(client, "https://${networkCheckPrimaryDomain.value.trim().ifBlank { "google.com" }}")
-                client.close()
-
-                networkStatus.value = when {
-                    ya && google -> NetworkStatusChecker.STATUS_FULL_INTERNET
-                    ya && !google -> NetworkStatusChecker.STATUS_WHITELIST_ONLY
-                    else -> NetworkStatusChecker.STATUS_NO_INTERNET
+                // Не перезаписываем статус сети (БС/ЧС) проверкой сквозь активный VPN/TUN:
+                // через рабочий туннель google.com всегда доступен, что ломает контекст ЭСАП.
+                if (!DesktopTunManager.isTunActive && coreState.value != DesktopCoreState.RUNNING) {
+                    detectAndUpdatePhysicalNetworkStatus(timeoutMs = 3000L, allowNoInternet = true)
                 }
-
                 fetchExitIp()
             } catch (e: Exception) {
                 GeekModeLogger.log("NetworkStatus", "Ошибка проверки сети: ${e.message}")
@@ -2025,19 +2245,55 @@ class DesktopAppState(
 
     val isSwitchingServer = MutableStateFlow(false)
 
-    fun switchToNextServer() {
+    fun switchToNextServer(fromFailover: Boolean = false) {
         if (isSwitchingServer.value) return
         if (!ensureLinuxSudoForTun(PendingSudoAction.SWITCH_TO_NEXT_SERVER)) return
         scope.launch {
             isSwitchingServer.value = true
             isManualSelection.value = false
             settingsRepo.setBoolean("pref_manual_server_selected", false)
-            xrayRunner.markStarting()
-            _smartConnectStatus.value = "Переключение на следующий сервер…"
             try {
-                // Снимаем активный TUN, чтобы проверка кандидатов при переключении шла по физической сети
-                withContext(Dispatchers.IO) {
-                    DesktopTunManager.ensureStopped(sessionSudoPassword)
+                esapManager.onSessionEnded(
+                    endedByFailure = fromFailover,
+                    serversForPrecompute = serverRepo.serversFlow.value,
+                    groupRegexMap = buildEsapGroupRegexMap()
+                )
+                val currentGuidBeforeSwitch = _selectedGuid.value
+                val currentProfileBeforeSwitch = currentGuidBeforeSwitch?.let { serverRepo.getServerConfig(it) }
+                val isCurrentPersonalBefore = currentProfileBeforeSwitch != null &&
+                    com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(currentProfileBeforeSwitch.subscriptionId)
+
+                if (!isCurrentPersonalBefore && multiTunnelCoordinator.snapshot.value.isActive) {
+                    val instantSlot = withContext(Dispatchers.IO) {
+                        multiTunnelCoordinator.failoverToStandby(if (fromFailover) "failover" else "switch")
+                    }
+                    if (instantSlot != null) {
+                        serverRepo.setSelectedServerGuid(instantSlot.serverGuid)
+                        _selectedGuid.value = instantSlot.serverGuid
+                        _smartConnectStatus.value = null
+                        serverRepo.getServerConfig(instantSlot.serverGuid)?.let { p ->
+                            onEsapSessionStarted(instantSlot.serverGuid, p)
+                        }
+                        GeekModeLogger.log(
+                            "MultiTunnel",
+                            "Мгновенное переключение на резерв ${instantSlot.chainTag}: ${instantSlot.serverRemarks}"
+                        )
+                        startFailoverWatchdog()
+                        fetchExitIp()
+                        return@launch
+                    }
+                }
+
+                xrayRunner.markStarting()
+                _smartConnectStatus.value = "Переключение на следующий сервер…"
+                val bgBindIface = activeTunBindInterface?.trim()?.takeIf { it.isNotEmpty() }
+                if (DesktopTunManager.isTunActive && bgBindIface != null) {
+                    GeekModeLogger.log("AppState", "Фоновый перебор серверов через физический интерфейс $bgBindIface без разрыва TUN.")
+                } else {
+                    // Снимаем активный TUN, чтобы проверка кандидатов при переключении шла по физической сети
+                    withContext(Dispatchers.IO) {
+                        DesktopTunManager.ensureStopped(sessionSudoPassword)
+                    }
                 }
                 val currentGuid = _selectedGuid.value
                 val currentProfile = currentGuid?.let { serverRepo.getServerConfig(it) }
@@ -2063,6 +2319,14 @@ class DesktopAppState(
                 }
 
                 val current = _selectedGuid.value
+                if (!isCurrentPersonal && !current.isNullOrBlank()) {
+                    if (fromFailover) {
+                        serverSwitchCooldown.markFailure(current)
+                        serverRepo.removeVipServer(current)
+                    } else {
+                        serverSwitchCooldown.markManualSwitch(current)
+                    }
+                }
                 val success = smartConnectManager.switchToNextServer(current)
                 if (!success) {
                     GeekModeLogger.log("AppState", "Быстрое переключение не нашло узлов, запуск полного поиска...")
@@ -2070,7 +2334,8 @@ class DesktopAppState(
                     val fullSuccess = smartConnectManager.startSmartConnect(
                         scenario = _scenario.value,
                         minSpeedMbps = minSpeedThresholdMbps.value,
-                        speedCheckEnabled = speedTestOnCheck.value
+                        speedCheckEnabled = speedTestOnCheck.value,
+                        excludeGuid = current
                     )
                     if (!fullSuccess) {
                         xrayRunner.setError("Нет доступных серверов под текущий сценарий")
@@ -2174,6 +2439,97 @@ class DesktopAppState(
         serviceCheckEnabled.value = enabled
         settingsRepo.setBoolean("pref_service_check_enabled", enabled)
         settingsRevision.value++
+    }
+
+    fun setMultiTunnelEnabled(enabled: Boolean) {
+        multiTunnelEnabled.value = enabled
+        settingsRepo.setBoolean(MultiTunnelConstants.PREF_ENABLED, enabled)
+        settingsRevision.value++
+    }
+
+    fun setMultiTunnelCount(count: Int) {
+        val clamped = count.coerceIn(MultiTunnelConstants.MIN_TUNNEL_COUNT, MultiTunnelConstants.MAX_TUNNEL_COUNT)
+        multiTunnelCount.value = clamped
+        settingsRepo.setInt(MultiTunnelConstants.PREF_TUNNEL_COUNT, clamped)
+        settingsRevision.value++
+    }
+
+    fun setMultiTunnelAutoReplenish(enabled: Boolean) {
+        multiTunnelAutoReplenish.value = enabled
+        settingsRepo.setBoolean(MultiTunnelConstants.PREF_AUTO_REPLENISH, enabled)
+        settingsRevision.value++
+    }
+
+    fun buildEsapGroupRegexMap(): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        for (sub in _subscriptions.value) {
+            if (sub.groupRegex.isNotBlank()) {
+                map[sub.id] = sub.groupRegex
+                map[sub.name] = sub.groupRegex
+                map["custom_sub_${sub.id}"] = sub.groupRegex
+            }
+        }
+        return map
+    }
+
+    private fun resolveSubscriptionName(subId: String): String {
+        val sub = _subscriptions.value.firstOrNull {
+            it.id == subId || it.name == subId || "custom_sub_${it.id}" == subId
+        }
+        return sub?.name ?: subId.ifBlank { "Manual" }
+    }
+
+    private fun currentEsapContext(): EsapNetworkContext {
+        return EsapNetworkContext.fromInternetStatus(networkStatus.value)
+    }
+
+    private fun currentEsapMode(profile: ProfileItem? = null): EsapMode {
+        val endpointOn = if (profile != null) {
+            !resolveActiveCustomEndpointUrl(profile).isNullOrBlank()
+        } else {
+            useCustomEndpoint.value && customEndpointUrl.value.isNotBlank()
+        }
+        return when {
+            endpointOn -> EsapMode.EXIT_NODE
+            serviceCheckEnabled.value -> EsapMode.SERVICES
+            else -> EsapMode.STANDARD
+        }
+    }
+
+    private fun onEsapSessionStarted(guid: String, profile: ProfileItem) {
+        if (com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(profile.subscriptionId)) return
+        esapManager.onSessionStarted(
+            guid = guid,
+            profile = profile,
+            subscriptionName = resolveSubscriptionName(profile.subscriptionId),
+            groupRegexMap = buildEsapGroupRegexMap(),
+            networkContext = currentEsapContext(),
+            mode = currentEsapMode(profile)
+        )
+    }
+
+    fun notifyEsapPrecompute() {
+        esapManager.precomputeAllAsync(serverRepo.serversFlow.value, buildEsapGroupRegexMap())
+    }
+
+    fun clearEsapHistory() {
+        esapManager.clearAll(serverRepo.serversFlow.value, buildEsapGroupRegexMap())
+    }
+
+    private fun buildMultiTunnelGeneratorOptions(): XrayGeneratorOptions {
+        val endpoint = if (useCustomEndpoint.value) customEndpointUrl.value.trim().ifBlank { null } else null
+        return XrayGeneratorOptions(
+            allowInsecureDefault = allowInsecure.value,
+            customEndpointUrl = endpoint,
+            muxEnabled = muxEnabled.value,
+            muxConcurrency = muxTcpConcurrency.value,
+            muxXudpConcurrency = muxXudpConcurrency.value,
+            fragmentEnabled = fragmentEnabled.value,
+            fragmentPackets = fragmentPackets.value,
+            fragmentLength = fragmentLength.value,
+            fragmentInterval = fragmentInterval.value,
+            bindInterface = activeTunBindInterface
+        )
     }
 
     fun toggleService(id: String, enabled: Boolean) {
@@ -2282,9 +2638,17 @@ class DesktopAppState(
         V2WCoreScanner.stop()
         isSwitchingServer.value = false
         stopFailoverWatchdog()
+        esapManager.onSessionEnded(
+            endedByFailure = false,
+            serversForPrecompute = serverRepo.serversFlow.value,
+            groupRegexMap = buildEsapGroupRegexMap()
+        )
+        multiTunnelBridge.clearTrackedSlots()
+        scope.launch { multiTunnelCoordinator.stop() }
         _smartConnectStatus.value = null
         exitIp.value = null
         exitIpError.value = null
+        activeTunBindInterface = null
         xrayRunner.stop()
         if (DesktopTunManager.isTunActive) {
             DesktopTunManager.stop(sessionSudoPassword)
@@ -2308,9 +2672,16 @@ class DesktopAppState(
         if (target) {
             val success = DesktopProxyManager.enableSystemProxy(socksPort.value, httpPort.value)
             isSystemProxyActive.value = success
+            if (success) {
+                GeekModeLogger.log("Proxy", "Системный прокси ОС включён (SOCKS=${socksPort.value}, HTTP=${httpPort.value})")
+            } else {
+                GeekModeLogger.log("Proxy", "Не удалось включить системный прокси ОС")
+                clipboardNotice.value = "Не удалось включить системный прокси ОС"
+            }
         } else {
             DesktopProxyManager.disableSystemProxy()
             isSystemProxyActive.value = false
+            GeekModeLogger.log("Proxy", "Системный прокси ОС отключён")
         }
     }
 
@@ -2381,18 +2752,26 @@ class DesktopAppState(
             val currentHttpPort = if (httpPort.value > 0 && httpPort.value != currentSocksPort) httpPort.value else currentSocksPort + 1
 
             _smartConnectStatus.value = "Запуск сетевого ядра Xray…"
+            val isTunMode = routingMode.value != "PROXY"
             // Снимаем предыдущий TUN до определения физического интерфейса и запуска нового Xray/TUN
-            if (DesktopTunManager.isTunActive || (DesktopTunManager.isWindows && routingMode.value != "PROXY")) {
+            if (DesktopTunManager.isTunActive || (DesktopTunManager.isWindows && isTunMode)) {
                 withContext(Dispatchers.IO) {
                     DesktopTunManager.ensureStopped(sessionSudoPassword)
                 }
             }
+            // Определяем реальный контекст физической сети (БС/ЧС), пока TUN снят
+            detectAndUpdatePhysicalNetworkStatus(timeoutMs = 1500L, allowNoInternet = false)
             // В TUN-режиме на Windows привязываем исходящие сокеты Xray к физическому адаптеру,
             // иначе трафик ядра (прямой/до сервера) заворачивается обратно в TUN и ломает интернет.
-            val tunBindInterface = if (routingMode.value != "PROXY" && DesktopTunManager.isWindows)
+            val tunBindInterface = if (isTunMode && DesktopTunManager.isWindows)
                 DesktopTunManager.detectPhysicalInterfaceNameForBind() else null
+            activeTunBindInterface = tunBindInterface
             if (tunBindInterface != null) GeekModeLogger.log("TUN", "Xray привязан к интерфейсу: $tunBindInterface")
             syncLoopbackProxyAuthenticator()
+            multiTunnelCoordinator.stop()
+            multiTunnelBridge.clearTrackedSlots()
+            val canMultiTunnel = multiTunnelEnabled.value &&
+                !com.kiktor.v2whitelist.core.model.PersonalServersConfig.isPersonalServer(profile.subscriptionId)
             val started = xrayRunner.start(
                 profile = profile,
                 scenario = _scenario.value,
@@ -2426,11 +2805,15 @@ class DesktopAppState(
                 fragmentPackets = fragmentPackets.value,
                 fragmentLength = fragmentLength.value,
                 fragmentInterval = fragmentInterval.value,
-                bindInterface = tunBindInterface
+                bindInterface = tunBindInterface,
+                useFakeDns = isTunMode && useFakeDns.value,
+                interceptDnsPort53 = isTunMode,
+                multiTunnelEnabled = canMultiTunnel
             )
             if (started) {
                 _smartConnectStatus.value = "Настройка маршрутизации (${routingMode.value})…"
-                if (routingMode.value == "PROXY") {
+                if (!isTunMode) {
+                    activeTunBindInterface = null
                     if (DesktopTunManager.isTunActive) {
                         DesktopTunManager.stop(sessionSudoPassword)
                     }
@@ -2459,6 +2842,15 @@ class DesktopAppState(
                     }
 
                     // Режим TUN: запуск сетевого адаптера v2w-tun (tun2socks либо кастомный v2w-tun)
+                    val parsedTunDns = vpnDns.value
+                        .split(',', ';', '\n', '\r', ' ', '\t')
+                        .map { it.trim() }
+                        .filter { token ->
+                            val parts = token.split('.')
+                            parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }
+                        }
+                        .distinct()
+                        .ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
                     val tunStarted = withContext(Dispatchers.IO) {
                         DesktopTunManager.start(
                             socksPort = currentSocksPort,
@@ -2472,13 +2864,16 @@ class DesktopAppState(
                                 directApps = appSplitDirectApps.value,
                                 proxyApps = appSplitProxyApps.value
                             ),
+                            directDns = internalDns.value.trim().ifBlank { null },
                             allowServiceMode = !windowsServiceDisabledByUser.value,
                             selfTestUrl = tunSelfTestUrl.value,
-                            bypassLan = vpnBypassLan.value
+                            bypassLan = vpnBypassLan.value,
+                            dnsServers = parsedTunDns
                         )
                     }
                     if (tunStarted) {
                         GeekModeLogger.log("TUN", "Сетевой интерфейс v2w-tun успешно поднят. Весь трафик ОС направлен через TUN.")
+                        refreshWindowsServiceStatus()
                         if (isSystemProxyActive.value) {
                             DesktopProxyManager.disableSystemProxy()
                             isSystemProxyActive.value = false
@@ -2496,6 +2891,7 @@ class DesktopAppState(
                         }
                         return@launch
                     } else {
+                        activeTunBindInterface = null
                         val failReason = DesktopTunManager.lastStartFailureReason
                         val reason = when (failReason) {
                             TunStartFailureReason.NO_DEFAULT_GATEWAY ->
@@ -2522,9 +2918,20 @@ class DesktopAppState(
                         }
                     }
                 }
-                checkNetworkStatus()
                 fetchExitIp()
                 _smartConnectStatus.value = null
+                onEsapSessionStarted(guid, profile)
+                if (canMultiTunnel && xrayRunner.isApiReady()) {
+                    multiTunnelCoordinator.start(
+                        config = MultiTunnelConfig(
+                            enabled = true,
+                            tunnelCount = multiTunnelCount.value,
+                            autoReplenish = multiTunnelAutoReplenish.value
+                        ),
+                        primaryGuid = guid,
+                        primaryRemarks = profile.remarks.ifBlank { profile.server.orEmpty() }
+                    )
+                }
                 startFailoverWatchdog()
             } else {
                 stopFailoverWatchdog()
@@ -2568,7 +2975,7 @@ class DesktopAppState(
                             GeekModeLogger.log("Failover", "Физическая сеть доступна, но туннель не отвечает. Запуск Auto-Failover...")
                             consecutiveFails = 0
                             withContext(Dispatchers.Main) {
-                                switchToNextServer()
+                                switchToNextServer(fromFailover = true)
                             }
                             break
                         } else {
@@ -3159,6 +3566,16 @@ class DesktopAppState(
         subscriptionUserAgent.value = subUserAgent
         subscriptionThreads.value = subThreads
         subscriptionAutoUpdate.value = subAutoUpdate
+        val cleanCheckUrl = sanitizeSingleLineInput(checkUrl)
+        val cleanTunSelfTestUrl = sanitizeSingleLineInput(tunSelfTestUrlVal)
+        val cleanVpnDns = sanitizeSingleLineInput(vpnDnsVal)
+        val cleanVpnAddress = sanitizeSingleLineInput(vpnAddressVal)
+        val cleanLocalLogin = sanitizeSingleLineInput(localLoginVal)
+        val cleanLocalPass = sanitizeSingleLineInput(localPassVal)
+        val cleanRemoteDns = sanitizeSingleLineInput(remoteDnsVal)
+        val cleanInternalDns = sanitizeSingleLineInput(internalDnsVal)
+        val cleanDnsHosts = sanitizeMultilineInput(dnsHostsVal)
+
         subscriptionUpdateIntervalMinutes.value = subIntervalMins
         subscriptionUpdateOnStartup.value = subUpdateOnStart
         subscriptionUpdateOnlyViaProxy.value = subOnlyViaProxy
@@ -3168,8 +3585,8 @@ class DesktopAppState(
         endpointE2eCheckEnabled.value = endpointE2eCheck
         fullScanManager.notifyConfigChanged()
         bypassRussianServices.value = bypassRu
-        connectionCheckServiceUrl.value = checkUrl
-        tunSelfTestUrl.value = tunSelfTestUrlVal
+        connectionCheckServiceUrl.value = cleanCheckUrl
+        tunSelfTestUrl.value = cleanTunSelfTestUrl
 
         smartConnectBatchSize.value = smartBatch
         smartDistributionPreset.value = smartPreset
@@ -3200,9 +3617,9 @@ class DesktopAppState(
         useLocalDns.value = localDnsVal
         useFakeDns.value = fakeDnsVal
         additionalHttpProxy.value = addHttpProxyVal
-        vpnDns.value = vpnDnsVal
+        vpnDns.value = cleanVpnDns
         vpnBypassLan.value = vpnBypassLanVal
-        vpnInterfaceAddress.value = vpnAddressVal
+        vpnInterfaceAddress.value = cleanVpnAddress
         vpnMtu.value = vpnMtuVal
         sniffingEnabled.value = sniffingVal
         routeOnly.value = routeOnlyVal
@@ -3226,11 +3643,11 @@ class DesktopAppState(
         socksPort.value = effectiveSocks
         httpPort.value = effectiveHttp
 
-        localProxyLogin.value = localLoginVal
-        localProxyPassword.value = localPassVal
-        remoteDns.value = remoteDnsVal
-        internalDns.value = internalDnsVal
-        dnsHosts.value = dnsHostsVal
+        localProxyLogin.value = cleanLocalLogin
+        localProxyPassword.value = cleanLocalPass
+        remoteDns.value = cleanRemoteDns
+        internalDns.value = cleanInternalDns
+        dnsHosts.value = cleanDnsHosts
         muxEnabled.value = muxVal
         muxTcpConcurrency.value = muxTcpVal
         muxXudpConcurrency.value = muxXudpVal
@@ -3273,8 +3690,8 @@ class DesktopAppState(
             settingsRepo.setString("pref_custom_endpoint_sub_url", customEndpointSub)
             settingsRepo.setBoolean("pref_endpoint_e2e_check_enabled", endpointE2eCheck)
             settingsRepo.setBoolean("pref_bypass_russian_services", bypassRu)
-            settingsRepo.setString("pref_conn_check_url", checkUrl)
-            settingsRepo.setString("pref_tun_self_test_url", tunSelfTestUrlVal)
+            settingsRepo.setString("pref_conn_check_url", cleanCheckUrl)
+            settingsRepo.setString("pref_tun_self_test_url", cleanTunSelfTestUrl)
 
             settingsRepo.setInt("pref_smart_batch_size", smartBatch)
             settingsRepo.setString("pref_smart_distribution", smartPreset)
@@ -3304,18 +3721,18 @@ class DesktopAppState(
             settingsRepo.setBoolean("pref_use_local_dns", localDnsVal)
             settingsRepo.setBoolean("pref_use_fakedns", fakeDnsVal)
             settingsRepo.setBoolean("pref_add_http_proxy", addHttpProxyVal)
-            settingsRepo.setString("pref_vpn_dns", vpnDnsVal)
+            settingsRepo.setString("pref_vpn_dns", cleanVpnDns)
             settingsRepo.setBoolean("pref_vpn_bypass_lan", vpnBypassLanVal)
-            settingsRepo.setString("pref_vpn_address", vpnAddressVal)
+            settingsRepo.setString("pref_vpn_address", cleanVpnAddress)
             settingsRepo.setInt("pref_vpn_mtu", vpnMtuVal)
             settingsRepo.setBoolean("pref_sniffing_enabled", sniffingVal)
             settingsRepo.setBoolean("pref_route_only", routeOnlyVal)
             settingsRepo.setBoolean("pref_allow_insecure", allowInsecureVal)
-            settingsRepo.setString("pref_local_proxy_login", localLoginVal)
-            settingsRepo.setString("pref_local_proxy_pass", localPassVal)
-            settingsRepo.setString("pref_remote_dns", remoteDnsVal)
-            settingsRepo.setString("pref_internal_dns", internalDnsVal)
-            settingsRepo.setString("pref_dns_hosts", dnsHostsVal)
+            settingsRepo.setString("pref_local_proxy_login", cleanLocalLogin)
+            settingsRepo.setString("pref_local_proxy_pass", cleanLocalPass)
+            settingsRepo.setString("pref_remote_dns", cleanRemoteDns)
+            settingsRepo.setString("pref_internal_dns", cleanInternalDns)
+            settingsRepo.setString("pref_dns_hosts", cleanDnsHosts)
             settingsRepo.setBoolean("pref_mux_enabled", muxVal)
             settingsRepo.setInt("pref_mux_tcp", muxTcpVal)
             settingsRepo.setInt("pref_mux_xudp", muxXudpVal)
@@ -3377,7 +3794,7 @@ class DesktopAppState(
         socksPort.value = 10808
         httpPort.value = 10809
         localProxyPort.value = 10808
-        autoEnableSystemProxy.value = false
+        autoEnableSystemProxy.value = true
         allowLan.value = false
         routingMode.value = "TUN"
 
@@ -3458,6 +3875,9 @@ class DesktopAppState(
         smartFailover.value = true
         failoverDegradationThresholdKb.value = 3
         failoverStuckDurationSeconds.value = 3
+        multiTunnelEnabled.value = false
+        multiTunnelCount.value = MultiTunnelConstants.MIN_TUNNEL_COUNT
+        multiTunnelAutoReplenish.value = true
 
         networkCheckEnabled.value = true
         networkCheckPrimaryDomain.value = "google.com"
@@ -3482,7 +3902,7 @@ class DesktopAppState(
         localProxyLogin.value = "v2w_${UUID.randomUUID().toString().take(6)}"
         localProxyPassword.value = UUID.randomUUID().toString().take(10)
         remoteDns.value = "1.1.1.1"
-        internalDns.value = "223.5.5.5"
+        internalDns.value = "77.88.8.8"
         dnsHosts.value = ""
         muxEnabled.value = false
         muxTcpConcurrency.value = 8
@@ -3491,6 +3911,11 @@ class DesktopAppState(
         fragmentLength.value = "50-100"
         fragmentInterval.value = "10-20"
         fragmentPackets.value = "tlshello"
+        geoAssetsSource.value = com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.DEFAULT_GEO_SOURCE
+        settingsRepo.setString(
+            "pref_geo_files_sources",
+            com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.DEFAULT_GEO_SOURCE
+        )
 
         settingsRevision.value++
         restartPeriodicSubscriptionUpdates()
@@ -3537,6 +3962,12 @@ class DesktopAppState(
         }
     }
 
+    fun setGeoAssetsSource(source: String) {
+        val normalized = com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.normalizeSource(source)
+        geoAssetsSource.value = normalized
+        settingsRepo.setString("pref_geo_files_sources", normalized)
+    }
+
     fun updateGeoAssetsNow(manual: Boolean = true) {
         if (isUpdatingGeoAssets.value) return
         isUpdatingGeoAssets.value = true
@@ -3549,7 +3980,8 @@ class DesktopAppState(
             val res = com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.updateNow(
                 httpProxyPort = proxyPort,
                 proxyUser = creds?.first,
-                proxyPass = creds?.second
+                proxyPass = creds?.second,
+                source = geoAssetsSource.value
             )
             res.updatedAtMs?.let { ts ->
                 geoAssetsLastUpdatedMs.value = ts
@@ -3910,7 +4342,7 @@ class DesktopAppState(
         subscriptionUrl.value = settingsRepo.getString("subscription_url")
         xrayBinaryPath.value = settingsRepo.getString("xray_path")
         v2wScanPath.value = settingsRepo.getString("v2w_scan_path")
-        autoEnableSystemProxy.value = settingsRepo.getBoolean("auto_enable_system_proxy", false)
+        autoEnableSystemProxy.value = settingsRepo.getBoolean("auto_enable_system_proxy", true)
         allowLan.value = settingsRepo.getBoolean("allow_lan", false)
         routingMode.value = settingsRepo.getString("pref_routing_mode", "TUN").let { if (it == "TUN" || it == "PROXY") it else "TUN" }
         uiTheme.value = settingsRepo.getString("ui_theme", "CYAN")
@@ -3998,6 +4430,12 @@ class DesktopAppState(
         smartFailover.value = settingsRepo.getBoolean("pref_smart_failover", true)
         failoverDegradationThresholdKb.value = settingsRepo.getInt("pref_failover_degradation_kb", 3)
         failoverStuckDurationSeconds.value = settingsRepo.getInt("pref_failover_stuck_sec", 3)
+        multiTunnelEnabled.value = settingsRepo.getBoolean(MultiTunnelConstants.PREF_ENABLED, false)
+        multiTunnelCount.value = settingsRepo.getInt(
+            MultiTunnelConstants.PREF_TUNNEL_COUNT,
+            MultiTunnelConstants.MIN_TUNNEL_COUNT
+        ).coerceIn(MultiTunnelConstants.MIN_TUNNEL_COUNT, MultiTunnelConstants.MAX_TUNNEL_COUNT)
+        multiTunnelAutoReplenish.value = settingsRepo.getBoolean(MultiTunnelConstants.PREF_AUTO_REPLENISH, true)
 
         networkCheckEnabled.value = settingsRepo.getBoolean("pref_network_check_enabled", true)
         networkCheckPrimaryDomain.value = settingsRepo.getString("pref_net_check_primary", "google.com")
@@ -4021,7 +4459,7 @@ class DesktopAppState(
         localProxyLogin.value = settingsRepo.getString("pref_local_proxy_login", localProxyLogin.value)
         localProxyPassword.value = settingsRepo.getString("pref_local_proxy_pass", localProxyPassword.value)
         remoteDns.value = settingsRepo.getString("pref_remote_dns", "1.1.1.1")
-        internalDns.value = settingsRepo.getString("pref_internal_dns", "223.5.5.5")
+        internalDns.value = settingsRepo.getString("pref_internal_dns", "77.88.8.8")
         dnsHosts.value = settingsRepo.getString("pref_dns_hosts", "")
         muxEnabled.value = settingsRepo.getBoolean("pref_mux_enabled", false)
         muxTcpConcurrency.value = settingsRepo.getInt("pref_mux_tcp", 8)
@@ -4031,6 +4469,12 @@ class DesktopAppState(
         fragmentInterval.value = settingsRepo.getString("pref_fragment_interval", "10-20")
         fragmentPackets.value = settingsRepo.getString("pref_fragment_packets", "tlshello")
         geoAutoUpdateIntervalDays.value = settingsRepo.getInt("pref_geo_auto_update_days", 7).coerceIn(0, 30)
+        geoAssetsSource.value = com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.normalizeSource(
+            settingsRepo.getString(
+                "pref_geo_files_sources",
+                com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.DEFAULT_GEO_SOURCE
+            )
+        )
         geoAssetsLastUpdatedMs.value = com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.getEffectiveLastUpdatedMillis(
             settingsRepo.getString("pref_geo_assets_last_update_ms", "").toLongOrNull() ?: 0L
         )
@@ -4046,5 +4490,11 @@ class DesktopAppState(
         val APP_VERSION: String get() = com.kiktor.v2whitelist.desktop.DesktopBuildConfig.VERSION_NAME
         const val GITHUB_REPO_API = "https://api.github.com/repos/NullCoreDeveloper/v2whitelist/releases"
         const val GITHUB_RELEASES_WEB = "https://github.com/NullCoreDeveloper/v2whitelist/releases"
+
+        internal fun sanitizeSingleLineInput(raw: String): String =
+            raw.replace("\r", "").replace("\n", "").trim()
+
+        internal fun sanitizeMultilineInput(raw: String): String =
+            raw.replace("\r\n", "\n").replace("\r", "\n").trim()
     }
 }

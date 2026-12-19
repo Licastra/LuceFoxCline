@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import com.kiktor.v2whitelist.desktop.engine.AppSplitMode
 import com.kiktor.v2whitelist.desktop.engine.DesktopTunManager
 import com.kiktor.v2whitelist.desktop.engine.TunEnginePreference
+import com.kiktor.v2whitelist.desktop.engine.WindowsServiceStatus
 import com.kiktor.v2whitelist.desktop.state.DesktopAppState
 import com.kiktor.v2whitelist.desktop.ui.components.DesktopStorageEncryptionCard
 import com.kiktor.v2whitelist.desktop.ui.i18n.LocalAppStrings
@@ -131,6 +132,9 @@ fun SettingsScreen(
     var smartFailover by remember { mutableStateOf(state.smartFailover.value) }
     var degradationKb by remember { mutableStateOf(state.failoverDegradationThresholdKb.value.toString()) }
     var stuckSec by remember { mutableStateOf(state.failoverStuckDurationSeconds.value.toString()) }
+    var multiTunnelEnabled by remember { mutableStateOf(state.multiTunnelEnabled.value) }
+    var multiTunnelCount by remember { mutableStateOf(state.multiTunnelCount.value) }
+    var multiTunnelAutoReplenish by remember { mutableStateOf(state.multiTunnelAutoReplenish.value) }
 
     // Проверка статуса сети
     var netCheckEnabled by remember { mutableStateOf(state.networkCheckEnabled.value) }
@@ -192,6 +196,7 @@ fun SettingsScreen(
     var sniffing by remember { mutableStateOf(state.sniffingEnabled.value) }
     var routeOnly by remember { mutableStateOf(state.routeOnly.value) }
     var allowLan by remember { mutableStateOf(state.allowLan.value) }
+    var autoSystemProxy by remember { mutableStateOf(state.autoEnableSystemProxy.value) }
     var allowInsecure by remember { mutableStateOf(state.allowInsecure.value) }
     var localPort by remember { mutableStateOf(state.localProxyPort.value.toString()) }
     var localLogin by remember { mutableStateOf(state.localProxyLogin.value) }
@@ -229,7 +234,7 @@ fun SettingsScreen(
             v2wPath = v2wPathInput,
             httpP = parsedHttpPort,
             socksP = parsedLocalPort,
-            autoSystemProxy = state.autoEnableSystemProxy.value,
+            autoSystemProxy = autoSystemProxy,
             lan = allowLan,
             directDomains = customDirect,
             proxyDomains = customProxy,
@@ -304,6 +309,9 @@ fun SettingsScreen(
             tunSelfTestUrlVal = tunSelfTestUrl
         )
         state.settingsRepo.runBatch {
+            state.setMultiTunnelEnabled(multiTunnelEnabled)
+            state.setMultiTunnelCount(multiTunnelCount)
+            state.setMultiTunnelAutoReplenish(multiTunnelAutoReplenish)
             state.setMinimizeToTray(minimizeToTray)
             state.setStopServiceOnExit(stopServiceOnExit)
             state.setAllowLan(allowLan)
@@ -353,6 +361,9 @@ fun SettingsScreen(
         smartFailover = state.smartFailover.value
         degradationKb = state.failoverDegradationThresholdKb.value.toString()
         stuckSec = state.failoverStuckDurationSeconds.value.toString()
+        multiTunnelEnabled = state.multiTunnelEnabled.value
+        multiTunnelCount = state.multiTunnelCount.value
+        multiTunnelAutoReplenish = state.multiTunnelAutoReplenish.value
         netCheckEnabled = state.networkCheckEnabled.value
         primaryDomain = state.networkCheckPrimaryDomain.value
         fallbackDomain = state.networkCheckFallbackDomain.value
@@ -387,6 +398,7 @@ fun SettingsScreen(
         sniffing = state.sniffingEnabled.value
         routeOnly = state.routeOnly.value
         allowLan = state.allowLan.value
+        autoSystemProxy = state.autoEnableSystemProxy.value
         allowInsecure = state.allowInsecure.value
         localPort = state.localProxyPort.value.toString()
         localLogin = state.localProxyLogin.value
@@ -448,6 +460,9 @@ fun SettingsScreen(
         smartFailover != state.smartFailover.value ||
         degradationKb != state.failoverDegradationThresholdKb.value.toString() ||
         stuckSec != state.failoverStuckDurationSeconds.value.toString() ||
+        multiTunnelEnabled != state.multiTunnelEnabled.value ||
+        multiTunnelCount != state.multiTunnelCount.value ||
+        multiTunnelAutoReplenish != state.multiTunnelAutoReplenish.value ||
         netCheckEnabled != state.networkCheckEnabled.value ||
         primaryDomain != state.networkCheckPrimaryDomain.value ||
         fallbackDomain != state.networkCheckFallbackDomain.value ||
@@ -482,6 +497,7 @@ fun SettingsScreen(
         sniffing != state.sniffingEnabled.value ||
         routeOnly != state.routeOnly.value ||
         allowLan != state.allowLan.value ||
+        autoSystemProxy != state.autoEnableSystemProxy.value ||
         allowInsecure != state.allowInsecure.value ||
         localPort != state.localProxyPort.value.toString() ||
         localLogin != state.localProxyLogin.value ||
@@ -894,6 +910,50 @@ fun SettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // 4.1. Мульти-туннель (Hot-Standby), независим от авто-failover
+                SettingsCard(
+                    title = strings.modeSectionMultiTunnel,
+                    icon = Icons.Default.SwapHoriz,
+                    description = strings.modeMultiTunnelToggleDesc
+                ) {
+                    SettingSwitchRow(
+                        title = strings.modeMultiTunnelToggleTitle,
+                        desc = strings.modeMultiTunnelToggleDesc,
+                        checked = multiTunnelEnabled,
+                        onCheckedChange = { multiTunnelEnabled = it }
+                    )
+                    if (multiTunnelEnabled) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = strings.modeMultiTunnelCountLabel,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            listOf(2, 3).forEach { count ->
+                                FilterChip(
+                                    selected = multiTunnelCount == count,
+                                    onClick = { multiTunnelCount = count },
+                                    label = { Text(count.toString()) }
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        SettingSwitchRow(
+                            title = strings.modeMultiTunnelAutoReplenish,
+                            desc = strings.modeMultiTunnelToggleDesc,
+                            checked = multiTunnelAutoReplenish,
+                            onCheckedChange = { multiTunnelAutoReplenish = it }
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -1360,6 +1420,7 @@ fun SettingsScreen(
 
                 // Автообновление geoip.dat / geosite.dat
                 val geoIntervalDays by state.geoAutoUpdateIntervalDays.collectAsState()
+                val geoSource by state.geoAssetsSource.collectAsState()
                 val geoLastUpdatedMs by state.geoAssetsLastUpdatedMs.collectAsState()
                 val isUpdatingGeo by state.isUpdatingGeoAssets.collectAsState()
                 val geoMessage by state.geoUpdateMessage.collectAsState()
@@ -1383,6 +1444,32 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Источник баз:",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        com.kiktor.v2whitelist.desktop.engine.DesktopGeoAssetsUpdater.GEO_SOURCES.forEach { src ->
+                            val label = when (src) {
+                                "runetfreedom/russia-v2ray-rules-dat" -> "runetfreedom (по умолч., ru-blocked)"
+                                "Loyalsoldier/v2ray-rules-dat" -> "Loyalsoldier"
+                                "Chocolate4U/Iran-v2ray-rules" -> "Chocolate4U (Iran)"
+                                else -> src
+                            }
+                            SettingsChip(
+                                label = label,
+                                selected = geoSource == src,
+                                onClick = { state.setGeoAssetsSource(src) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = "Автообновление по расписанию:",
                         fontSize = 12.sp,
@@ -1613,7 +1700,7 @@ fun SettingsScreen(
                                             enabled = true
                                         )
                                         state.saveSubscription(newSub)
-                                        state.updateAllActiveSubscriptions()
+                                        state.updateSingleSubscription(newSub.id)
                                     } else {
                                         val lines = trimmed.lines().map { it.trim() }.filter { it.isNotBlank() }
                                         for (line in lines) {
@@ -1900,12 +1987,40 @@ fun SettingsScreen(
 
             DesktopSettingsCategory.VPN_CORE -> {
                 if (DesktopTunManager.isWindows) {
-                    val isServiceActive by state.isWindowsServiceAvailable.collectAsState()
+                    LaunchedEffect(Unit) {
+                        state.refreshWindowsServiceStatus()
+                    }
+                    val serviceInfo by state.windowsServiceInfo.collectAsState()
                     SettingsCard(
                         title = "Служба Windows (v2w-service)",
                         icon = Icons.Default.Security,
                         description = "Фоновая системная служба для работы TUN-режима без запроса прав администратора (UAC)"
                     ) {
+                        val statusText = when (serviceInfo.status) {
+                            WindowsServiceStatus.RUNNING -> "Статус: Служба активна"
+                            WindowsServiceStatus.STOPPED -> "Статус: Установлена (остановлена)"
+                            WindowsServiceStatus.RUNNING_WRONG_PATH -> "Статус: Запущена из другой папки"
+                            WindowsServiceStatus.RUNNING_NO_IPC -> "Статус: Запущена в Windows, но IPC не отвечает"
+                            WindowsServiceStatus.NOT_INSTALLED -> "Статус: Служба не установлена"
+                        }
+                        val statusColor = when (serviceInfo.status) {
+                            WindowsServiceStatus.RUNNING -> MaterialTheme.colorScheme.primary
+                            WindowsServiceStatus.STOPPED -> MaterialTheme.colorScheme.onSurface
+                            WindowsServiceStatus.RUNNING_WRONG_PATH, WindowsServiceStatus.RUNNING_NO_IPC -> AccentAmber
+                            WindowsServiceStatus.NOT_INSTALLED -> MaterialTheme.colorScheme.error
+                        }
+                        val statusDesc = when (serviceInfo.status) {
+                            WindowsServiceStatus.RUNNING ->
+                                "TUN работает прозрачно от имени SYSTEM без UAC окон при запуске."
+                            WindowsServiceStatus.STOPPED ->
+                                "Тип запуска: по требованию. Автоматически стартует при включении TUN."
+                            WindowsServiceStatus.RUNNING_WRONG_PATH ->
+                                "Активна служба из ${serviceInfo.runningExePath ?: "другого каталога"} — обновите её для текущей версии."
+                            WindowsServiceStatus.RUNNING_NO_IPC ->
+                                "Служба числится запущенной в SCM, но локальный IPC не отвечает — переустановите её."
+                            WindowsServiceStatus.NOT_INSTALLED ->
+                                "Установите службу один раз, чтобы TUN запускался без прав администратора."
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1913,34 +2028,67 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isServiceActive) "Статус: Служба активна" else "Статус: Служба не установлена / остановлена",
+                                    text = statusText,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
-                                    color = if (isServiceActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                    color = statusColor
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = if (isServiceActive)
-                                        "TUN работает прозрачно от имени SYSTEM без UAC окон при запуске."
-                                    else
-                                        "Установите службу один раз, чтобы TUN запускался без прав администратора.",
+                                    text = statusDesc,
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Spacer(Modifier.width(12.dp))
-                            if (!isServiceActive) {
-                                Button(
-                                    onClick = { state.installWindowsService() },
-                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                                ) {
-                                    Text("Установить службу")
-                                }
-                            } else {
-                                OutlinedButton(
-                                    onClick = { state.uninstallWindowsService() }
-                                ) {
-                                    Text("Удалить службу")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                when (serviceInfo.status) {
+                                    WindowsServiceStatus.NOT_INSTALLED -> {
+                                        Button(
+                                            onClick = { state.installWindowsService() },
+                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                                        ) {
+                                            Text("Установить службу")
+                                        }
+                                    }
+                                    WindowsServiceStatus.STOPPED -> {
+                                        Button(
+                                            onClick = { state.startWindowsService() },
+                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                                        ) {
+                                            Text("Запустить")
+                                        }
+                                        OutlinedButton(onClick = { state.uninstallWindowsService() }) {
+                                            Text("Удалить")
+                                        }
+                                    }
+                                    WindowsServiceStatus.RUNNING_WRONG_PATH -> {
+                                        Button(
+                                            onClick = { state.installWindowsService() },
+                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                                        ) {
+                                            Text("Обновить службу")
+                                        }
+                                        OutlinedButton(onClick = { state.uninstallWindowsService() }) {
+                                            Text("Удалить")
+                                        }
+                                    }
+                                    WindowsServiceStatus.RUNNING_NO_IPC -> {
+                                        Button(
+                                            onClick = { state.installWindowsService() },
+                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                                        ) {
+                                            Text("Переустановить")
+                                        }
+                                        OutlinedButton(onClick = { state.uninstallWindowsService() }) {
+                                            Text("Удалить")
+                                        }
+                                    }
+                                    WindowsServiceStatus.RUNNING -> {
+                                        OutlinedButton(onClick = { state.uninstallWindowsService() }) {
+                                            Text("Удалить службу")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1954,7 +2102,7 @@ fun SettingsScreen(
                         Spacer(Modifier.height(10.dp))
                         OutlinedTextField(
                             value = tunSelfTestUrl,
-                            onValueChange = { tunSelfTestUrl = it },
+                            onValueChange = { tunSelfTestUrl = it.replace("\r", "").replace("\n", "") },
                             label = { Text(strings.tunSelfTestUrlLabel) },
                             placeholder = { Text("https://ya.ru") },
                             supportingText = { Text(strings.tunSelfTestUrlDesc, fontSize = 11.sp) },
@@ -2015,12 +2163,12 @@ fun SettingsScreen(
                     SettingSwitchRow(title = strings.localDns, desc = strings.localDnsDesc, checked = localDns, onCheckedChange = { localDns = it })
                     SettingSwitchRow(title = strings.fakeDns, desc = strings.fakeDnsDesc, checked = fakeDns, onCheckedChange = { fakeDns = it })
                     SettingSwitchRow(title = strings.additionalHttpProxy, desc = strings.additionalHttpProxyDesc, checked = addHttpProxy, onCheckedChange = { addHttpProxy = it })
-                    OutlinedTextField(value = vpnDns, onValueChange = { vpnDns = it }, label = { Text(strings.vpnDnsLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = vpnDns, onValueChange = { vpnDns = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.vpnDnsLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
                     SettingSwitchRow(title = strings.vpnBypassLan, desc = strings.vpnBypassLanDesc, checked = bypassLan, onCheckedChange = { bypassLan = it })
-                    OutlinedTextField(value = vpnAddress, onValueChange = { vpnAddress = it }, label = { Text(strings.vpnAddressLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = vpnAddress, onValueChange = { vpnAddress = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.vpnAddressLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = vpnMtu, onValueChange = { vpnMtu = it }, label = { Text(strings.vpnMtuLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = vpnMtu, onValueChange = { vpnMtu = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.vpnMtuLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -2034,10 +2182,11 @@ fun SettingsScreen(
                     SettingSwitchRow(title = strings.sniffingEnable, desc = strings.sniffingEnableDesc, checked = sniffing, onCheckedChange = { sniffing = it })
                     SettingSwitchRow(title = strings.routeOnlyEnable, desc = strings.routeOnlyEnableDesc, checked = routeOnly, onCheckedChange = { routeOnly = it })
                     SettingSwitchRow(title = strings.allowLanEnable, desc = strings.allowLanEnableDesc, checked = allowLan, onCheckedChange = { allowLan = it })
+                    SettingSwitchRow(title = strings.autoSystemProxyTitle, desc = strings.autoSystemProxyDesc, checked = autoSystemProxy, onCheckedChange = { autoSystemProxy = it })
                     SettingSwitchRow(title = strings.allowInsecureEnable, desc = strings.allowInsecureEnableDesc, checked = allowInsecure, onCheckedChange = { allowInsecure = it })
                     OutlinedTextField(
                         value = localPort,
-                        onValueChange = { localPort = it },
+                        onValueChange = { localPort = it.replace("\r", "").replace("\n", "") },
                         label = { Text(strings.localProxyPortLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -2049,15 +2198,15 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = localLogin, onValueChange = { localLogin = it }, label = { Text(strings.localProxyLoginLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = localLogin, onValueChange = { localLogin = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.localProxyLoginLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = localPass, onValueChange = { localPass = it }, label = { Text(strings.localProxyPasswordLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = localPass, onValueChange = { localPass = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.localProxyPasswordLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = remoteDns, onValueChange = { remoteDns = it }, label = { Text(strings.remoteDnsLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = remoteDns, onValueChange = { remoteDns = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.remoteDnsLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = internalDns, onValueChange = { internalDns = it }, label = { Text(strings.internalDnsLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = internalDns, onValueChange = { internalDns = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.internalDnsLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = dnsHosts, onValueChange = { dnsHosts = it }, label = { Text(strings.dnsHostsLabel) }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = dnsHosts, onValueChange = { dnsHosts = it.replace("\r\n", "\n").replace("\r", "\n") }, label = { Text(strings.dnsHostsLabel) }, modifier = Modifier.fillMaxWidth())
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -2171,7 +2320,7 @@ fun SettingsScreen(
                     icon = Icons.Default.MoreHoriz,
                     description = strings.cardSystemTrayDesc
                 ) {
-                    OutlinedTextField(value = connCheckUrl, onValueChange = { connCheckUrl = it }, label = { Text(strings.connCheckUrlLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = connCheckUrl, onValueChange = { connCheckUrl = it.replace("\r", "").replace("\n", "") }, label = { Text(strings.connCheckUrlLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(10.dp))
                     SettingSwitchRow(title = strings.minimizeToTrayEnable, desc = strings.minimizeToTrayEnableDesc, checked = minimizeToTray, onCheckedChange = { minimizeToTray = it })
                 }

@@ -322,6 +322,10 @@
     <string name="summary_pref_smart_failover_threshold">Triggers probe when incoming throughput is below this threshold during requests. Default: 3 KB/s</string>
     <string name="title_pref_smart_failover_stall">Stall Detection Time (seconds)</string>
     <string name="summary_pref_smart_failover_stall">How many seconds traffic must stall before express probe triggers. Default: 3s</string>
+    <string name="title_pref_vpn_killswitch">Killswitch (hold TUN on disconnect)</string>
+    <string name="summary_pref_vpn_killswitch">Keep an empty VPN interface when servers fail so traffic does not leak directly (excluded apps continue bypassing VPN)</string>
+    <string name="notification_killswitch_title">Killswitch active</string>
+    <string name="notification_killswitch_content">Server lost — traffic blocked, searching for a working server…</string>
     <string name="failover_notification_title">Server connection lost</string>
     <string name="failover_notification_content">Searching for a new server...</string>
     <!-- LUCEFOX: branded settings header -->
@@ -566,6 +570,8 @@
     <string name="location_filter_mode_exclude_hint">Selected locations will NOT be used</string>
     <string name="location_filter_mode_whitelist_hint">Only selected locations will be used</string>
     <string name="location_filter_locations_title">Locations</string>
+    <string name="location_filter_sort_count">By servers</string>
+    <string name="location_filter_sort_alpha">A–Z</string>
     <string name="location_filter_empty">No available locations. Update subscription.</string>
     <string name="location_filter_server_count">Servers: %d</string>
     <string name="location_filter_unknown">Unknown</string>
@@ -685,6 +691,10 @@
     <string name="custom_sub_empty">No custom subscriptions</string>
     <string name="custom_sub_added">Subscription added</string>
     <string name="custom_sub_removed">Subscription removed</string>
+    <string name="custom_sub_duplicate_title">Subscription already exists</string>
+    <string name="custom_sub_duplicate_msg">A subscription \"%1$s\" with the same URL or mirror already exists.\n\nMerge new mirrors and parameters into the existing subscription, or cancel creation?</string>
+    <string name="custom_sub_duplicate_merge">Merge</string>
+    <string name="custom_sub_merged">Merged with existing subscription</string>
     <string name="title_last_update">Last updated: %s</string>
     <string name="title_last_update_never">Never</string>
     <string name="title_pref_check_update_now">Check for updates now</string>
@@ -724,6 +734,7 @@
     <string name="update_signature_failed">Security check failed! APK might be corrupted or compromised.</string>
     <string name="update_failed_installer">Failed to start installer</string>
     <string name="update_failed_download">Failed to download APK</string>
+    <string name="update_install_permission_required">Allow installing updates from this source in settings</string>
 
     <!-- About Screen & Dialog -->
     <string name="about_app_description">ПроБел is a lightweight and optimized client designed to bypass network censorship, throttling, and whitelist-only restrictions, providing fast and uninterrupted access.</string>
@@ -740,9 +751,9 @@
     <string name="scenario_auto_title">0. Auto (Recommended)</string>
     <string name="scenario_auto_desc">Smart network adaptation: fast standard VPN on Wi-Fi and regular networks, automatic switch to Whitelist bypass during network jamming and throttling.</string>
     <string name="scenario_vpn_title">1. Standard VPN</string>
-    <string name="scenario_vpn_desc">For accessing blocked websites and social media.\nIncludes: igareck Blacklist, KIZYAK Blacklist, CYBERPORTAL Blacklist, RKP Blacklist, EtoneYa Blacklist</string>
+    <string name="scenario_vpn_desc">For accessing blocked websites and social media.\nIncludes: igareck Blacklist, CYBERPORTAL Blacklist, RKP Blacklist, EtoneYa Blacklist</string>
     <string name="scenario_whitelist_title">2. Whitelist Bypass (Anti-throttling)</string>
-    <string name="scenario_whitelist_desc">For connectivity during internet shutdowns, jamming, or whitelist-only access.\nIncludes: zieng2, KIZYAK Whitelist (both), CYBERPORTAL Whitelist, EtoneYa Whitelist</string>
+    <string name="scenario_whitelist_desc">For connectivity during internet shutdowns, jamming, or whitelist-only access.\nIncludes: zieng2, CYBERPORTAL Whitelist, RKP Whitelist, EtoneYa Whitelist</string>
     <string name="scenario_youtube_title">3. YouTube &amp; Music</string>
     <string name="scenario_youtube_desc">For accelerating and unblocking YouTube and streaming services.\nIncludes: EtoneYa YouTube, Music, Aetris</string>
     <string name="scenario_keep_title">4. Keep As Is</string>
@@ -1080,6 +1091,10 @@
     <string name="server_list_switch_check_services">Check services during scan</string>
     <string name="server_list_switch_services_disabled_by_endpoint">Service check disabled (exit node active)</string>
     <string name="server_list_smart_connect_busy">Server search in progress…</string>
+    <string name="server_list_btn_ping_alive">Ping alive</string>
+    <string name="server_list_pinging_alive">Pinging alive servers…</string>
+    <string name="server_list_no_alive">No alive servers to ping</string>
+    <string name="server_list_share_chooser">Share server</string>
     <string name="server_list_btn_stop_vip">Stop</string>
     <string name="server_list_btn_disconnect">Disconnect</string>
     <string name="server_list_long_press_hint">Tip: hold a server to connect quickly</string>
@@ -1119,4 +1134,33 @@
     <string name="mode_services_toggle_desc">Before connecting, verifies that selected sites and apps (Telegram, YouTube, AI, etc.) actually open through the server.</string>
     <string name="mode_services_configure_btn">Select services (%1$d/%2$d)</string>
     <string name="mode_services_disabled_by_endpoint">Disabled while an exit node is active — traffic is routed through your custom server.</string>
+
+    <string name="title_pref_multi_tunnel_enabled">Multi-Tunnel (Hot-Standby)</string>
+    <string name="summary_pref_multi_tunnel_enabled">Keeps warm backup servers in background for instant failover and manual switch without restarting Xray/TUN (preserves IP when Exit Node is enabled)</string>
+    <string name="title_pref_multi_tunnel_count">Tunnel pool size</string>
+    <string name="multi_tunnel_count_2">2 tunnels (1 active + 1 standby)</string>
+    <string name="multi_tunnel_count_3">3 tunnels (1 active + 2 standby)</string>
+    <string name="title_pref_multi_tunnel_auto_replenish">Auto-replenish standby pool</string>
+    <string name="summary_pref_multi_tunnel_auto_replenish">Automatically searches for a new backup server after failover or dead standby removal</string>
+
+    <string name="esap_open_dashboard_btn">Open ASAP Panel</string>
+    <string name="esap_panel_title">ASAP</string>
+    <string name="esap_subtitle">Heuristic &amp; statistical analytics for subscriptions, locations/tags, SNI, and stability (split by WL/BL)</string>
+    <string name="esap_help_title">How ASAP works</string>
+    <string name="esap_help_body">ASAP evaluates alive ratio (with Bayesian smoothing), service or Exit Node success rate, measured speed, session uptime until failure (manual disconnects never penalize), and minimal latency weight.\n\nWL and BL metrics are strictly isolated. Top subscriptions, locations, and SNIs bubble up smoothly without connection lag.</string>
+    <string name="esap_clear_btn">Reset</string>
+    <string name="esap_clear_confirm_title">Clear ASAP history?</string>
+    <string name="esap_clear_confirm_desc">All accumulated scores, charts, and reports will be deleted.</string>
+    <string name="esap_context_wl">WL (Whitelist)</string>
+    <string name="esap_context_bl">BL (Regular)</string>
+    <string name="esap_mode_standard">Standard</string>
+    <string name="esap_mode_services">Services</string>
+    <string name="esap_mode_exit_node">Exit Node</string>
+    <string name="esap_section_subscriptions">Subscription Ranking</string>
+    <string name="esap_section_locations">Locations / Regex Tags</string>
+    <string name="esap_section_sni">SNI Performance</string>
+    <string name="esap_section_reports">Report History</string>
+    <string name="esap_empty_state">No data for this slice yet. Run a full scan or Smart Connect — ASAP collects metrics automatically.</string>
+    <string name="esap_empty_section">Not enough data yet</string>
+    <string name="esap_samples_label">Samples</string>
 </resources>

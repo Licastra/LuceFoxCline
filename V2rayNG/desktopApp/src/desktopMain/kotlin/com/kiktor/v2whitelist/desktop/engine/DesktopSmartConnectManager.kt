@@ -1,5 +1,9 @@
 package com.kiktor.v2whitelist.desktop.engine
 
+import com.kiktor.v2whitelist.core.domain.esap.EsapGradientRanker
+import com.kiktor.v2whitelist.core.domain.esap.EsapMode
+import com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext
+import com.kiktor.v2whitelist.core.domain.esap.EsapServerSample
 import com.kiktor.v2whitelist.core.domain.network.NetworkStatusChecker
 import com.kiktor.v2whitelist.core.domain.personal.PersonalConnectDecision
 import com.kiktor.v2whitelist.core.domain.personal.PersonalServerEvaluator
@@ -45,8 +49,14 @@ class DesktopSmartConnectManager(
     private val xrayRunner: XrayDesktopRunner,
     private val subscriptionsProvider: () -> List<CustomSubData> = { emptyList() },
     private val networkStatusProvider: () -> Int = { NetworkStatusChecker.STATUS_FULL_INTERNET },
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val bindInterfaceProvider: () -> String? = { null },
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+    private val esapManager: DesktopEsapManager? = null,
+    private val onNetworkStatusDetected: ((Int) -> Unit)? = null,
+    private val switchCooldown: com.kiktor.v2whitelist.core.domain.failover.ServerSwitchCooldown =
+        com.kiktor.v2whitelist.core.domain.failover.ServerSwitchCooldown()
 ) {
+    private fun resolveBindInterface(): String? = bindInterfaceProvider()?.trim()?.takeIf { it.isNotEmpty() }
     var onStageChanged: ((SmartConnectStage, String) -> Unit)? = null
     var onServerConnected: ((guid: String, profile: ProfileItem) -> Unit)? = null
     var connectAction: ((guid: String, profile: ProfileItem) -> Unit)? = null
@@ -110,20 +120,40 @@ class DesktopSmartConnectManager(
         DesktopProfileVerifier.stop()
     }
 
+    private suspend fun detectPhysicalStatusIfDirect(): Int? {
+        if (resolveBindInterface() != null) return null
+        if (!settingsRepo.getBoolean("pref_network_check_enabled", true)) {
+            onNetworkStatusDetected?.invoke(NetworkStatusChecker.STATUS_FULL_INTERNET)
+            return NetworkStatusChecker.STATUS_FULL_INTERNET
+        }
+        val primary = settingsRepo.getString("pref_network_check_url_1", "google.com").ifBlank { "google.com" }
+        val fallback = settingsRepo.getString("pref_network_check_url_2", "ya.ru").ifBlank { "ya.ru" }
+        return try {
+            val status = withTimeoutOrNull(2200L) {
+                NetworkStatusChecker.checkInternetStatus(
+                    foreignUrl = primary,
+                    domesticUrl = fallback,
+                    timeoutMs = 1500L
+                )
+            }
+            if (status != null && status != NetworkStatusChecker.STATUS_NO_INTERNET) {
+                onNetworkStatusDetected?.invoke(status)
+            }
+            status
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun resolveEffectiveScenario(scenario: AppScenario): AppScenario {
+        val detected = detectPhysicalStatusIfDirect()
         if (scenario != AppScenario.AUTO) {
             return when (scenario) {
                 AppScenario.WHITELIST -> AppScenario.WHITELIST
                 else -> AppScenario.VPN_BLACKLIST
             }
         }
-        val status = try {
-            withTimeoutOrNull(1200L) {
-                NetworkStatusChecker.checkTcpInternetStatus()
-            } ?: networkStatusProvider()
-        } catch (_: Exception) {
-            networkStatusProvider()
-        }
+        val status = detected ?: networkStatusProvider()
         return if (status == NetworkStatusChecker.STATUS_WHITELIST_ONLY) {
             AppScenario.WHITELIST
         } else {
@@ -134,7 +164,8 @@ class DesktopSmartConnectManager(
     suspend fun startSmartConnect(
         scenario: AppScenario = settingsRepo.getAppScenario(),
         minSpeedMbps: Double = 1.0,
-        speedCheckEnabled: Boolean = true
+        speedCheckEnabled: Boolean = true,
+        excludeGuid: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val currentJob = coroutineContext[Job]
         if (activeJob != null && activeJob != currentJob) {
@@ -143,6 +174,7 @@ class DesktopSmartConnectManager(
         activeJob = currentJob
         V2WCoreScanner.stop()
         DesktopProfileVerifier.stop()
+        var activeEsapFlush: (() -> Unit)? = null
 
         try {
             val effectiveScenario = resolveEffectiveScenario(scenario)
@@ -229,6 +261,7 @@ class DesktopSmartConnectManager(
                             endpointE2eCheckEnabled = endpointE2eCheck,
                             serviceCheckEnabled = serviceCheckEnabled,
                             servicesToCheck = servicesList,
+                            bindInterface = resolveBindInterface(),
                             onStatusUpdate = { text -> onStageChanged?.invoke(SmartConnectStage.VERIFYING_NODE, text) }
                         )
                         if (res.success) {
@@ -269,6 +302,7 @@ class DesktopSmartConnectManager(
                                     endpointE2e = endpointE2eCheck,
                                     serviceCheck = serviceCheckEnabled && personalEndpointUrl.isNullOrBlank(),
                                     services = servicesList,
+                                    bindInterface = resolveBindInterface(),
                                     onNodeHit = { guid, profile, delayMs, checkedByV2W ->
                                         personalChannel.trySend(V2WScanCandidate(guid, profile, delayMs, checkedByV2W))
                                         personalWinner != null
@@ -295,6 +329,7 @@ class DesktopSmartConnectManager(
                                     servicesToCheck = servicesList,
                                     speedOnlyMode = candidate.checkedByV2W && v2wFullVerifyMode,
                                     preMeasuredLatencyMs = candidate.delayMs,
+                                    bindInterface = resolveBindInterface(),
                                     onStatusUpdate = { text -> onStageChanged?.invoke(SmartConnectStage.VERIFYING_NODE, text) }
                                 )
                                 if (vRes.success) {
@@ -332,6 +367,7 @@ class DesktopSmartConnectManager(
                                 endpointE2eCheckEnabled = endpointE2eCheck,
                                 serviceCheckEnabled = serviceCheckEnabled,
                                 servicesToCheck = servicesList,
+                                bindInterface = resolveBindInterface(),
                                 onStatusUpdate = { text -> onStageChanged?.invoke(SmartConnectStage.VERIFYING_NODE, text) }
                             )
                             if (vRes.success) {
@@ -371,9 +407,26 @@ class DesktopSmartConnectManager(
                 return@withContext false
             }
 
-            // Фильтрация кандидатов по сценарию (БС / ЧС / YouTube / Авто) + фильтр локаций 1-в-1 как на Android
-            val filterConfig = loadLocationFilterConfig(scenario = scenario)
-            val candidates = SmartServerSelector.filterServerPairs(allPublicServers, filterConfig).shuffled()
+            // Фильтрация кандидатов по сценарию (БС / ЧС / YouTube / Авто) + градиентная выборка ЭСАП
+            val filterConfig = loadLocationFilterConfig(excludeGuid = excludeGuid, scenario = scenario)
+            val filtered = SmartServerSelector.filterServerPairs(allPublicServers, filterConfig)
+            val esapContext = EsapNetworkContext.fromInternetStatus(networkStatusProvider())
+            val esapMode = when {
+                !customEndpointUrl.isNullOrBlank() -> EsapMode.EXIT_NODE
+                serviceCheckEnabled -> EsapMode.SERVICES
+                else -> EsapMode.STANDARD
+            }
+            val esapSamples = java.util.concurrent.ConcurrentHashMap<String, EsapServerSample>()
+            activeEsapFlush = {
+                flushSmartConnectEsap(esapSamples, esapContext, esapMode, allServers, filterConfig.groupRegexMap)
+            }
+            val subNameMap = buildSubNameMap()
+            val candidates = esapManager?.rankCandidates(
+                candidates = filtered,
+                networkContext = esapContext,
+                mode = esapMode,
+                groupRegexMap = filterConfig.groupRegexMap
+            ) ?: filtered.shuffled()
             if (candidates.isEmpty()) {
                 GeekModeLogger.log("SmartConnect", "Нет серверов, соответствующих сценарию $scenario с учетом фильтра стран.")
                 onStageChanged?.invoke(SmartConnectStage.FAILED, "Нет серверов под сценарий $scenario")
@@ -383,12 +436,18 @@ class DesktopSmartConnectManager(
             // ══════════════════════════════════════════════════════════════════════════════
             // ЭТАП 1: Проверка Топ-серверов (Fast Path через v2w-core + Xray)
             // ══════════════════════════════════════════════════════════════════════════════
-            val vipGuids = serverRepo.getVipServerGuids()
+            val vipGuids = serverRepo.getVipServerGuids().filter { it != excludeGuid }
             if (vipGuids.isNotEmpty()) {
                 onStageChanged?.invoke(SmartConnectStage.CHECKING_VIP, "Быстрое подключение через топ серверов…")
                 GeekModeLogger.log("SmartConnect", "Топ-кэш: проверка ${vipGuids.size} узлов (потоков: $verifyConcurrency)...")
 
-                val vipCandidates = vipGuids.mapNotNull { guid -> candidates.find { it.first == guid } }
+                val rawVipCandidates = vipGuids.mapNotNull { guid -> candidates.find { it.first == guid } }
+                val (freshVip, cooledVip) = switchCooldown.partitionWithFallback(
+                    candidates = rawVipCandidates,
+                    guidSelector = { it.first },
+                    hardExcludeGuids = setOfNotNull(excludeGuid)
+                )
+                val vipCandidates = if (excludeGuid != null) freshVip else (freshVip + cooledVip)
                 val vipWinner = checkTopCacheViaV2WOrFallback(
                     items = vipCandidates,
                     v2wPath = v2wPath,
@@ -427,6 +486,17 @@ class DesktopSmartConnectManager(
                     if (res.latencyMs > 0) {
                         onNodeVerified?.invoke(guid, res.latencyMs)
                     }
+                    esapSamples[guid] = buildEsapSample(
+                        profile = profile,
+                        success = true,
+                        latencyMs = res.latencyMs,
+                        speedMbps = res.speedMbps,
+                        subNameMap = subNameMap,
+                        regexMap = filterConfig.groupRegexMap,
+                        isExitNode = !customEndpointUrl.isNullOrBlank(),
+                        serviceCheckCount = if (serviceCheckEnabled && customEndpointUrl.isNullOrBlank()) servicesList.count { it.enabled } else 0
+                    )
+                    flushSmartConnectEsap(esapSamples, esapContext, esapMode, allServers, filterConfig.groupRegexMap)
                     GeekModeLogger.log("SmartConnect", "Топ-сервер подтвержден: ${profile.remarks} (${res.latencyMs}ms, ${res.speedMbps?.let { "%.2f".format(it) } ?: "—"} Мбит/с)")
                     onStageChanged?.invoke(SmartConnectStage.SUCCESS, "Нашли отличный сервер! Подключаемся к $serverName…")
                     delay(250)
@@ -463,7 +533,21 @@ class DesktopSmartConnectManager(
                         endpointE2e = endpointE2eCheck,
                         serviceCheck = serviceCheckEnabled && customEndpointUrl.isNullOrBlank(),
                         services = servicesList,
+                        bindInterface = resolveBindInterface(),
                         onNodeHit = { guid, profile, delayMs, checkedByV2W ->
+                            esapSamples.putIfAbsent(
+                                guid,
+                                buildEsapSample(
+                                    profile = profile,
+                                    success = true,
+                                    latencyMs = delayMs.takeIf { it > 0L },
+                                    speedMbps = null,
+                                    subNameMap = subNameMap,
+                                    regexMap = filterConfig.groupRegexMap,
+                                    isExitNode = !customEndpointUrl.isNullOrBlank(),
+                                    serviceCheckCount = 0
+                                )
+                            )
                             channel.trySend(V2WScanCandidate(guid, profile, delayMs, checkedByV2W))
                             winnerFound.get()
                         }
@@ -509,6 +593,7 @@ class DesktopSmartConnectManager(
                                         servicesToCheck = servicesList,
                                         speedOnlyMode = candidate.checkedByV2W && v2wFullVerifyMode,
                                         preMeasuredLatencyMs = candidate.delayMs,
+                                        bindInterface = resolveBindInterface(),
                                         onStatusUpdate = { text ->
                                             if (!winnerFound.get()) {
                                                 onStageChanged?.invoke(SmartConnectStage.VERIFYING_NODE, text)
@@ -518,6 +603,16 @@ class DesktopSmartConnectManager(
                                 }
 
                                 if (verifyRes.success) {
+                                    esapSamples[candidate.guid] = buildEsapSample(
+                                        profile = candidate.profile,
+                                        success = true,
+                                        latencyMs = if (verifyRes.latencyMs > 0) verifyRes.latencyMs else candidate.delayMs,
+                                        speedMbps = verifyRes.speedMbps,
+                                        subNameMap = subNameMap,
+                                        regexMap = filterConfig.groupRegexMap,
+                                        isExitNode = !customEndpointUrl.isNullOrBlank(),
+                                        serviceCheckCount = if (serviceCheckEnabled && customEndpointUrl.isNullOrBlank()) servicesList.count { it.enabled } else 0
+                                    )
                                     if (winnerFound.compareAndSet(false, true)) {
                                         winnerResult.complete(candidate to verifyRes)
                                         scanJob.cancel()
@@ -526,6 +621,16 @@ class DesktopSmartConnectManager(
                                     }
                                     break
                                 } else {
+                                    esapSamples[candidate.guid] = buildEsapSample(
+                                        profile = candidate.profile,
+                                        success = verifyRes.isAlive,
+                                        latencyMs = if (verifyRes.latencyMs > 0) verifyRes.latencyMs else candidate.delayMs.takeIf { it > 0L },
+                                        speedMbps = verifyRes.speedMbps,
+                                        subNameMap = subNameMap,
+                                        regexMap = filterConfig.groupRegexMap,
+                                        isExitNode = !customEndpointUrl.isNullOrBlank(),
+                                        serviceCheckCount = if (verifyRes.isAlive && serviceCheckEnabled && customEndpointUrl.isNullOrBlank()) servicesList.count { it.enabled } else 0
+                                    )
                                     GeekModeLogger.log("SmartConnect", "Узел $serverName не прошел проверку (${verifyRes.errorMessage ?: "таймаут"}), берем следующий...")
                                 }
                             }
@@ -585,6 +690,7 @@ class DesktopSmartConnectManager(
                         }
 
                         onStageChanged?.invoke(SmartConnectStage.SUCCESS, "Нашли отличный сервер! Подключаемся к $serverName…")
+                        flushSmartConnectEsap(esapSamples, esapContext, esapMode, allServers, filterConfig.groupRegexMap)
                         delay(250)
                         connectAndFinish(winCandidate.guid, winCandidate.profile)
                         stage2Connected = true
@@ -625,6 +731,17 @@ class DesktopSmartConnectManager(
                     if (res.latencyMs > 0) {
                         onNodeVerified?.invoke(guid, res.latencyMs)
                     }
+                    esapSamples[guid] = buildEsapSample(
+                        profile = profile,
+                        success = true,
+                        latencyMs = res.latencyMs,
+                        speedMbps = res.speedMbps,
+                        subNameMap = subNameMap,
+                        regexMap = filterConfig.groupRegexMap,
+                        isExitNode = !customEndpointUrl.isNullOrBlank(),
+                        serviceCheckCount = if (serviceCheckEnabled && customEndpointUrl.isNullOrBlank()) servicesList.count { it.enabled } else 0
+                    )
+                    flushSmartConnectEsap(esapSamples, esapContext, esapMode, allServers, filterConfig.groupRegexMap)
                     GeekModeLogger.log("SmartConnect", "Классический фоллбек нашел узел: $serverName")
                     serverRepo.addVipServer(guid, limit)
                     onStageChanged?.invoke(SmartConnectStage.SUCCESS, "Нашли отличный сервер! Подключаемся к $serverName…")
@@ -635,9 +752,11 @@ class DesktopSmartConnectManager(
             }
 
             GeekModeLogger.log("SmartConnect", "Все этапы завершены. Ни один узел не прошел проверку.")
+            flushSmartConnectEsap(esapSamples, esapContext, esapMode, allServers, filterConfig.groupRegexMap)
             onStageChanged?.invoke(SmartConnectStage.FAILED, "Серверы не найдены. Попробуйте обновить список.")
             return@withContext false
         } finally {
+            activeEsapFlush?.invoke()
             if (activeJob == currentJob) {
                 activeJob = null
             }
@@ -690,8 +809,10 @@ class DesktopSmartConnectManager(
         activeJob = currentJob
         V2WCoreScanner.stop()
         DesktopProfileVerifier.stop()
+        var activeEsapFlush: (() -> Unit)? = null
 
         try {
+            detectPhysicalStatusIfDirect()
             val allServers = serverRepo.serversFlow.value
             val allPublicServers = allServers.filter {
                 !PersonalServersConfig.isPersonalServer(it.second.subscriptionId)
@@ -701,16 +822,28 @@ class DesktopSmartConnectManager(
             val candidates = SmartServerSelector.filterServerPairs(allPublicServers, filterConfig)
             if (candidates.isEmpty()) return@withContext false
 
-            val xrayPath = settingsRepo.getString("xray_path").takeIf { it.isNotBlank() && java.io.File(it).exists() }
-            val v2wPath = settingsRepo.getString("v2w_scan_path").takeIf { it.isNotBlank() && java.io.File(it).exists() }
             val customEndpointUrl = if (settingsRepo.getBoolean("pref_custom_endpoint_enabled", false)) {
                 settingsRepo.getString("pref_custom_endpoint_url").ifBlank { null }
             } else null
-            val endpointE2eCheck = settingsRepo.getBoolean("pref_endpoint_e2e_check_enabled", true)
             val serviceCheckEnabled = settingsRepo.getBoolean("pref_service_check_enabled", false)
             val servicesList = com.kiktor.v2whitelist.core.model.servicecheck.ServiceCheckItem.parseList(
                 settingsRepo.getString("pref_service_check_items", "")
             )
+            val esapCtx = EsapNetworkContext.fromInternetStatus(networkStatusProvider())
+            val esapModeSwitch = when {
+                !customEndpointUrl.isNullOrBlank() -> EsapMode.EXIT_NODE
+                serviceCheckEnabled -> EsapMode.SERVICES
+                else -> EsapMode.STANDARD
+            }
+            val subNameMap = buildSubNameMap()
+            val esapSamples = java.util.concurrent.ConcurrentHashMap<String, EsapServerSample>()
+            activeEsapFlush = {
+                flushSmartConnectEsap(esapSamples, esapCtx, esapModeSwitch, allServers, filterConfig.groupRegexMap)
+            }
+
+            val xrayPath = settingsRepo.getString("xray_path").takeIf { it.isNotBlank() && java.io.File(it).exists() }
+            val v2wPath = settingsRepo.getString("v2w_scan_path").takeIf { it.isNotBlank() && java.io.File(it).exists() }
+            val endpointE2eCheck = settingsRepo.getBoolean("pref_endpoint_e2e_check_enabled", true)
             val limit = settingsRepo.getInt("pref_vip_cache_limit", 5)
             val verifyConcurrency = settingsRepo.getInt("pref_verify_concurrency", 4).coerceIn(1, 10)
             val tcpPrecheckConcurrency = settingsRepo.getInt("pref_tcp_precheck_concurrency", 100).coerceIn(1, 200)
@@ -727,14 +860,19 @@ class DesktopSmartConnectManager(
                 if (it < 1000) 4000L else it.toLong()
             }
 
-            // 1. Быстрый путь: Топ-кэш (через v2w-core + Xray)
+            // 1. Быстрый путь: Топ-кэш (сначала только свежие узлы вне cooldown)
             val vipGuids = serverRepo.getVipServerGuids().filter { it != currentGuid }
-            if (vipGuids.isNotEmpty()) {
+            val allVipCandidates = vipGuids.mapNotNull { guid -> candidates.find { it.first == guid } }
+            val (freshVipCandidates, cooledVipCandidates) = switchCooldown.partitionWithFallback(
+                candidates = allVipCandidates,
+                guidSelector = { it.first },
+                hardExcludeGuids = setOfNotNull(currentGuid)
+            )
+            if (freshVipCandidates.isNotEmpty()) {
                 onStageChanged?.invoke(SmartConnectStage.CHECKING_VIP, "Быстрое подключение через топ серверов…")
-                GeekModeLogger.log("SmartConnect", "Смена сервера: проверка ${vipGuids.size} узлов из топ-кэша...")
-                val vipCandidates = vipGuids.mapNotNull { guid -> candidates.find { it.first == guid } }
+                GeekModeLogger.log("SmartConnect", "Смена сервера: проверка ${freshVipCandidates.size} узлов из топ-кэша (вне cooldown)...")
                 val vipWin = checkTopCacheViaV2WOrFallback(
-                    items = vipCandidates,
+                    items = freshVipCandidates,
                     v2wPath = v2wPath,
                     v2wCoreSockets = v2wCoreSockets,
                     tcpPrecheckConcurrency = tcpPrecheckConcurrency,
@@ -750,7 +888,19 @@ class DesktopSmartConnectManager(
                     customEndpointUrl = customEndpointUrl,
                     endpointE2eCheck = endpointE2eCheck,
                     serviceCheckEnabled = serviceCheckEnabled,
-                    servicesList = servicesList
+                    servicesList = servicesList,
+                    onFailed = { guid, profile ->
+                        esapSamples[guid] = buildEsapSample(
+                            profile = profile,
+                            success = false,
+                            latencyMs = null,
+                            speedMbps = null,
+                            subNameMap = subNameMap,
+                            regexMap = filterConfig.groupRegexMap,
+                            isExitNode = !customEndpointUrl.isNullOrBlank(),
+                            serviceCheckCount = 0
+                        )
+                    }
                 )
                 if (vipWin != null) {
                     val (guid, profile) = vipWin.first
@@ -759,6 +909,18 @@ class DesktopSmartConnectManager(
                     if (res.latencyMs > 0) {
                         onNodeVerified?.invoke(guid, res.latencyMs)
                     }
+                    esapSamples[guid] = buildEsapSample(
+                        profile = profile,
+                        success = true,
+                        latencyMs = res.latencyMs,
+                        speedMbps = res.speedMbps,
+                        subNameMap = subNameMap,
+                        regexMap = filterConfig.groupRegexMap,
+                        isExitNode = !customEndpointUrl.isNullOrBlank(),
+                        serviceCheckCount = if (serviceCheckEnabled && customEndpointUrl.isNullOrBlank()) servicesList.count { it.enabled } else 0
+                    )
+                    flushSmartConnectEsap(esapSamples, esapCtx, esapModeSwitch, allServers, filterConfig.groupRegexMap)
+                    activeEsapFlush = null
                     GeekModeLogger.log("SmartConnect", "Топ-сервер подтвержден при смене: $serverName")
                     onStageChanged?.invoke(SmartConnectStage.SUCCESS, "Подключаемся к $serverName…")
                     delay(250)
@@ -767,42 +929,90 @@ class DesktopSmartConnectManager(
                 }
             }
 
-            // 2. Если VIP не ответил — параллельный перебор остальных кандидатов
+            // 2. Если свежий VIP не ответил — перебор свежих кандидатов (с учетом ЭСАП),
+            // а если свежих рабочих нет — мягкий fallback на охлаждённые (в порядке давности)
             onStageChanged?.invoke(SmartConnectStage.VERIFYING_NODE, "Выбираем другой сервер…")
-            GeekModeLogger.log("SmartConnect", "Смена сервера: перебор ${candidates.size} кандидатов (потоков: $verifyConcurrency)...")
-            val nonVipCandidates = candidates.shuffled().filter { !vipGuids.contains(it.first) }
-            val switchWin = verifyListInParallel(
-                items = nonVipCandidates,
-                concurrency = verifyConcurrency,
-                xrayPath = xrayPath,
-                timeoutMs = speedTestTimeoutMs,
-                speedCheckEnabled = false,
-                minSpeedMbps = 0.5,
-                bytesToDownload = speedTestBytes,
-                customEndpointUrl = customEndpointUrl,
-                endpointE2eCheck = endpointE2eCheck,
-                serviceCheckEnabled = serviceCheckEnabled,
-                servicesList = servicesList,
-                acceptPredicate = { res -> res.success && (res.latencyMs <= 0 || res.latencyMs < 3000L) }
+            val nonVipRaw = candidates.filter { !vipGuids.contains(it.first) }
+            val (freshNonVip, cooledNonVip) = switchCooldown.partitionWithFallback(
+                candidates = nonVipRaw,
+                guidSelector = { it.first },
+                hardExcludeGuids = setOfNotNull(currentGuid)
             )
-            if (switchWin != null) {
-                val (winPair, res) = switchWin
-                val (guid, profile) = winPair
-                val serverName = profile.remarks.ifBlank { profile.server }
-                serverRepo.addVipServer(guid, limit)
-                if (res.latencyMs > 0) {
-                    onNodeVerified?.invoke(guid, res.latencyMs)
+            val rankedFreshNonVip = esapManager?.rankCandidates(freshNonVip, esapCtx, esapModeSwitch, filterConfig.groupRegexMap)
+                ?: freshNonVip.shuffled()
+            val cooledFallbackPool = (cooledVipCandidates + cooledNonVip).distinctBy { it.first }
+            val candidateBatches = buildList {
+                if (rankedFreshNonVip.isNotEmpty()) add(rankedFreshNonVip)
+                if (cooledFallbackPool.isNotEmpty()) add(cooledFallbackPool)
+            }
+
+            for ((batchIdx, batch) in candidateBatches.withIndex()) {
+                if (batchIdx > 0) {
+                    GeekModeLogger.log(
+                        "SmartConnect",
+                        "Смена сервера: свежие узлы не подошли, проверяем ${batch.size} узлов после cooldown..."
+                    )
+                } else {
+                    GeekModeLogger.log("SmartConnect", "Смена сервера: перебор ${batch.size} кандидатов (потоков: $verifyConcurrency)...")
                 }
-                GeekModeLogger.log("SmartConnect", "Новый узел подтвержден при смене: $serverName")
-                onStageChanged?.invoke(SmartConnectStage.SUCCESS, "Подключаемся к $serverName…")
-                delay(250)
-                connectAndFinish(guid, profile)
-                return@withContext true
+                val switchWin = verifyListInParallel(
+                    items = batch,
+                    concurrency = verifyConcurrency,
+                    xrayPath = xrayPath,
+                    timeoutMs = speedTestTimeoutMs,
+                    speedCheckEnabled = false,
+                    minSpeedMbps = 0.5,
+                    bytesToDownload = speedTestBytes,
+                    customEndpointUrl = customEndpointUrl,
+                    endpointE2eCheck = endpointE2eCheck,
+                    serviceCheckEnabled = serviceCheckEnabled,
+                    servicesList = servicesList,
+                    acceptPredicate = { res -> res.success && (res.latencyMs <= 0 || res.latencyMs < 3000L) },
+                    onFailed = { guid, profile ->
+                        esapSamples[guid] = buildEsapSample(
+                            profile = profile,
+                            success = false,
+                            latencyMs = null,
+                            speedMbps = null,
+                            subNameMap = subNameMap,
+                            regexMap = filterConfig.groupRegexMap,
+                            isExitNode = !customEndpointUrl.isNullOrBlank(),
+                            serviceCheckCount = 0
+                        )
+                    }
+                )
+                if (switchWin != null) {
+                    val (winPair, res) = switchWin
+                    val (guid, profile) = winPair
+                    val serverName = profile.remarks.ifBlank { profile.server }
+                    serverRepo.addVipServer(guid, limit)
+                    if (res.latencyMs > 0) {
+                        onNodeVerified?.invoke(guid, res.latencyMs)
+                    }
+                    esapSamples[guid] = buildEsapSample(
+                        profile = profile,
+                        success = true,
+                        latencyMs = res.latencyMs,
+                        speedMbps = res.speedMbps,
+                        subNameMap = subNameMap,
+                        regexMap = filterConfig.groupRegexMap,
+                        isExitNode = !customEndpointUrl.isNullOrBlank(),
+                        serviceCheckCount = if (serviceCheckEnabled && customEndpointUrl.isNullOrBlank()) servicesList.count { it.enabled } else 0
+                    )
+                    flushSmartConnectEsap(esapSamples, esapCtx, esapModeSwitch, allServers, filterConfig.groupRegexMap)
+                    activeEsapFlush = null
+                    GeekModeLogger.log("SmartConnect", "Новый узел подтвержден при смене: $serverName")
+                    onStageChanged?.invoke(SmartConnectStage.SUCCESS, "Подключаемся к $serverName…")
+                    delay(250)
+                    connectAndFinish(guid, profile)
+                    return@withContext true
+                }
             }
             GeekModeLogger.log("SmartConnect", "Смена сервера: ни один узел не подошел.")
             onStageChanged?.invoke(SmartConnectStage.FAILED, "Серверы не найдены. Попробуйте обновить список.")
             return@withContext false
         } finally {
+            activeEsapFlush?.invoke()
             if (activeJob == currentJob) {
                 activeJob = null
             }
@@ -869,6 +1079,7 @@ class DesktopSmartConnectManager(
                     endpointE2e = endpointE2eCheck,
                     serviceCheck = serviceCheckEnabled && customEndpointUrl.isNullOrBlank(),
                     services = servicesList,
+                    bindInterface = resolveBindInterface(),
                     onNodeHit = { guid, profile, delayMs, checkedByV2W ->
                         if (seenGuids.add(guid)) {
                             channel.trySend(V2WScanCandidate(guid, profile, delayMs, checkedByV2W))
@@ -904,6 +1115,7 @@ class DesktopSmartConnectManager(
                                 servicesToCheck = servicesList,
                                 speedOnlyMode = candidate.checkedByV2W && v2wFullVerifyMode,
                                 preMeasuredLatencyMs = candidate.delayMs,
+                                bindInterface = resolveBindInterface(),
                                 onStatusUpdate = { text ->
                                     if (!winnerFound.get()) {
                                         onStageChanged?.invoke(SmartConnectStage.VERIFYING_NODE, text)
@@ -997,6 +1209,7 @@ class DesktopSmartConnectManager(
                         endpointE2eCheckEnabled = endpointE2eCheck,
                         serviceCheckEnabled = serviceCheckEnabled,
                         servicesToCheck = servicesList,
+                        bindInterface = resolveBindInterface(),
                         onStatusUpdate = { text ->
                             if (!found.get()) {
                                 onStageChanged?.invoke(SmartConnectStage.VERIFYING_NODE, text)
@@ -1074,7 +1287,8 @@ class DesktopSmartConnectManager(
                     serviceCheckEnabled = serviceCheckEnabled,
                     servicesToCheck = servicesList,
                     speedOnlyMode = candidate.checkedByV2W && v2wFullVerifyMode,
-                    preMeasuredLatencyMs = candidate.delayMs
+                    preMeasuredLatencyMs = candidate.delayMs,
+                    bindInterface = resolveBindInterface()
                 )
                 if (res.success) {
                     serverRepo.addVipServer(candidate.guid, limit)
@@ -1091,6 +1305,297 @@ class DesktopSmartConnectManager(
                 GeekModeLogger.log("SmartConnect", "Фоновое пополнение топ-кэша завершено. Добавлено: $added узлов.")
             }
         }
+    }
+
+    /**
+     * Фоновый поиск одного рабочего транзитного кандидата для Hot-Standby мульти-туннеля
+     * без изменения текущего статуса подключения и без остановки активного Xray.
+     */
+    suspend fun findStandbyCandidate(excludeGuids: Set<String>): Pair<String, ProfileItem>? =
+        withContext(Dispatchers.IO) {
+            val customEndpointUrl = if (settingsRepo.getBoolean("pref_custom_endpoint_enabled", false)) {
+                settingsRepo.getString("pref_custom_endpoint_url").ifBlank { null }
+            } else null
+
+            val allPublicServers = serverRepo.serversFlow.value.filter {
+                !PersonalServersConfig.isPersonalServer(it.second.subscriptionId)
+            }
+            if (allPublicServers.isEmpty()) return@withContext null
+
+            val filterConfig = loadLocationFilterConfig(scenario = settingsRepo.getAppScenario())
+            val candidates = SmartServerSelector.filterServerPairs(allPublicServers, filterConfig)
+                .filter { (guid, _) -> !excludeGuids.contains(guid) }
+            if (candidates.isEmpty()) return@withContext null
+
+            val serviceCheckEnabled = settingsRepo.getBoolean("pref_service_check_enabled", false) &&
+                customEndpointUrl.isNullOrBlank()
+            val servicesList = if (serviceCheckEnabled) {
+                com.kiktor.v2whitelist.core.model.servicecheck.ServiceCheckItem.parseList(
+                    settingsRepo.getString("pref_service_check_items", "")
+                )
+            } else emptyList()
+
+            val esapMode = when {
+                !customEndpointUrl.isNullOrBlank() -> EsapMode.EXIT_NODE
+                serviceCheckEnabled -> EsapMode.SERVICES
+                else -> EsapMode.STANDARD
+            }
+
+            val vipSet = serverRepo.getVipServerGuids().toSet()
+            val vipCandidates = candidates.filter { vipSet.contains(it.first) }
+            val regularFiltered = candidates.filter { !vipSet.contains(it.first) }
+            val esapCtx = EsapNetworkContext.fromInternetStatus(networkStatusProvider())
+            val regularOrdered = esapManager?.rankCandidates(
+                regularFiltered,
+                esapCtx,
+                esapMode,
+                filterConfig.groupRegexMap
+            ) ?: regularFiltered.shuffled()
+
+            val xrayPath = settingsRepo.getString("xray_path")
+                .takeIf { it.isNotBlank() && java.io.File(it).exists() }
+            val v2wPath = settingsRepo.getString("v2w_scan_path")
+                .takeIf { it.isNotBlank() && java.io.File(it).exists() }
+            val endpointE2eCheck = settingsRepo.getBoolean("pref_endpoint_e2e_check_enabled", true)
+            val speedCheckEnabled = settingsRepo.getBoolean("pref_speed_test_on_check", true)
+            val minSpeedMbps = if (speedCheckEnabled) {
+                (settingsRepo.getString("pref_min_speed_mbps", "1.0").toDoubleOrNull() ?: 1.0).coerceAtLeast(0.0)
+            } else 0.0
+            val speedTestBytes = settingsRepo.getInt("pref_speed_test_bytes", 2_000_000).let {
+                if (it < 10_000) 2_000_000L else it.toLong()
+            }
+            val timeoutMs = settingsRepo.getInt("pref_speed_test_timeout_ms", 3000).let {
+                if (it < 1000) 3000L else it.toLong()
+            }
+            val concurrency = settingsRepo.getInt("pref_verify_concurrency", 4).coerceIn(1, 6)
+            val bindIface = resolveBindInterface()
+            val useV2wCore = settingsRepo.getBoolean("pref_use_v2w_core", true)
+            val v2wFullVerifyMode = settingsRepo.getBoolean("pref_v2w_full_verify_mode", true)
+            val v2wSockets = settingsRepo.getInt("pref_v2w_core_sockets", 35).coerceIn(8, 20)
+            val tcpPrecheckConcurrency = settingsRepo.getInt("pref_tcp_precheck_concurrency", 100).coerceIn(24, 60)
+            val connCheckUrl = V2WCoreScanner.resolveGenerate204DestUrl(
+                settingsRepo.getString("pref_conn_check_url", "")
+            )
+
+            // 1. Основной путь: быстрый потоковый поиск через v2w-core (Top Cache + ESAP)
+            if (useV2wCore) {
+                val v2wPool = buildList {
+                    addAll(vipCandidates)
+                    addAll(regularOrdered.take(200))
+                }
+                if (v2wPool.isNotEmpty()) {
+                    GeekModeLogger.log("MultiTunnel", "Desktop standby search via v2w-core: ${v2wPool.size} candidates")
+                    val v2wChannel = Channel<V2WScanCandidate>(Channel.UNLIMITED)
+                    val winnerFound = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val winnerResult = CompletableDeferred<Pair<String, ProfileItem>?>()
+
+                    val scanJob = launch(Dispatchers.IO) {
+                        try {
+                            V2WCoreScanner.runStreamingScan(
+                                servers = v2wPool,
+                                customBinaryPath = v2wPath,
+                                firstOnly = false,
+                                concurrency = v2wSockets,
+                                tcpConcurrency = tcpPrecheckConcurrency,
+                                fullVerifyMode = v2wFullVerifyMode,
+                                destUrl = connCheckUrl,
+                                endpointUrl = customEndpointUrl,
+                                endpointE2e = endpointE2eCheck,
+                                serviceCheck = serviceCheckEnabled,
+                                services = servicesList,
+                                bindInterface = bindIface,
+                                onNodeHit = { guid, profile, delayMs, checkedByV2W ->
+                                    v2wChannel.trySend(V2WScanCandidate(guid, profile, delayMs, checkedByV2W))
+                                    winnerFound.get()
+                                }
+                            )
+                        } finally {
+                            v2wChannel.close()
+                        }
+                    }
+
+                    val v2wWinner = try {
+                        coroutineScope {
+                            val workerCount = concurrency.coerceIn(1, 4)
+                            val workers = (0 until workerCount).map {
+                                launch(Dispatchers.IO) {
+                                    for (cand in v2wChannel) {
+                                        if (!isActive || winnerFound.get()) break
+                                        val res = DesktopProfileVerifier.verifyProfile(
+                                            profile = cand.profile,
+                                            xrayBinaryPath = xrayPath,
+                                            timeoutMs = timeoutMs,
+                                            speedCheckEnabled = speedCheckEnabled && minSpeedMbps > 0.0,
+                                            minSpeedMbps = minSpeedMbps,
+                                            bytesToDownload = speedTestBytes,
+                                            customEndpointUrl = customEndpointUrl,
+                                            endpointE2eCheckEnabled = endpointE2eCheck,
+                                            serviceCheckEnabled = serviceCheckEnabled,
+                                            servicesToCheck = servicesList,
+                                            speedOnlyMode = cand.checkedByV2W && v2wFullVerifyMode,
+                                            preMeasuredLatencyMs = cand.delayMs,
+                                            bindInterface = bindIface
+                                        )
+                                        if (res.success && winnerFound.compareAndSet(false, true)) {
+                                            if (res.latencyMs > 0L) {
+                                                onNodeVerified?.invoke(cand.guid, res.latencyMs)
+                                            }
+                                            winnerResult.complete(cand.guid to cand.profile)
+                                            scanJob.cancel()
+                                            v2wChannel.close()
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            launch {
+                                workers.joinAll()
+                                if (!winnerResult.isCompleted) {
+                                    winnerResult.complete(null)
+                                }
+                            }
+                            winnerResult.await()
+                        }
+                    } finally {
+                        scanJob.cancel()
+                    }
+                    if (v2wWinner != null) return@withContext v2wWinner
+                }
+                if (!settingsRepo.getBoolean("pref_use_fallback_scanner", true)) {
+                    return@withContext null
+                }
+            }
+
+            // 2. Fallback: TCP precheck + Xray-проверка
+            val orderedCandidates = buildList {
+                addAll(vipCandidates)
+                addAll(regularOrdered.take(80))
+            }
+
+            val tcpReachable = coroutineScope {
+                val semaphore = kotlinx.coroutines.sync.Semaphore(32)
+                orderedCandidates.map { pair ->
+                    async {
+                        semaphore.acquire()
+                        try {
+                            val host = pair.second.server.orEmpty()
+                            val port = pair.second.serverPort?.toIntOrNull() ?: 443
+                            val ok = host.isNotBlank() &&
+                                com.kiktor.v2whitelist.core.domain.ping.rawTcpPing(host, port, 1200L) >= 0L
+                            if (ok) pair else null
+                        } finally {
+                            semaphore.release()
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            if (tcpReachable.isEmpty()) return@withContext null
+
+            val queue = Channel<Pair<String, ProfileItem>>(tcpReachable.size)
+            tcpReachable.forEach { queue.trySend(it) }
+            queue.close()
+
+            val found = java.util.concurrent.atomic.AtomicBoolean(false)
+            val result = CompletableDeferred<Pair<String, ProfileItem>?>()
+
+            coroutineScope {
+                val workerCount = concurrency.coerceIn(1, tcpReachable.size)
+                val workers = (0 until workerCount).map {
+                    launch(Dispatchers.IO) {
+                        for ((guid, profile) in queue) {
+                            if (!isActive || found.get()) break
+                            val res = DesktopProfileVerifier.verifyProfile(
+                                profile = profile,
+                                xrayBinaryPath = xrayPath,
+                                timeoutMs = timeoutMs,
+                                speedCheckEnabled = speedCheckEnabled && minSpeedMbps > 0.0,
+                                minSpeedMbps = minSpeedMbps,
+                                bytesToDownload = speedTestBytes,
+                                customEndpointUrl = customEndpointUrl,
+                                endpointE2eCheckEnabled = endpointE2eCheck,
+                                serviceCheckEnabled = serviceCheckEnabled,
+                                servicesToCheck = servicesList,
+                                bindInterface = bindIface
+                            )
+                            if (res.success && found.compareAndSet(false, true)) {
+                                if (res.latencyMs > 0L) {
+                                    onNodeVerified?.invoke(guid, res.latencyMs)
+                                }
+                                result.complete(guid to profile)
+                                queue.close()
+                                break
+                            }
+                        }
+                    }
+                }
+                launch {
+                    workers.joinAll()
+                    if (!result.isCompleted) {
+                        result.complete(null)
+                    }
+                }
+                result.await().also {
+                    workers.forEach { it.cancel() }
+                }
+            }
+        }
+
+    private fun buildSubNameMap(): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        for (sub in subscriptionsProvider()) {
+            map[sub.id] = sub.name
+            map[sub.name] = sub.name
+            map["custom_sub_${sub.id}"] = sub.name
+        }
+        return map
+    }
+
+    private fun buildEsapSample(
+        profile: ProfileItem,
+        success: Boolean,
+        latencyMs: Long?,
+        speedMbps: Double?,
+        subNameMap: Map<String, String>,
+        regexMap: Map<String, String>,
+        isExitNode: Boolean,
+        serviceCheckCount: Int
+    ): EsapServerSample {
+        val sid = profile.subscriptionId.ifBlank { "__manual__" }
+        val subName = subNameMap[profile.subscriptionId] ?: sid
+        val tag = ServerTagResolver.resolveServerTag(profile.remarks, regexMap[profile.subscriptionId])
+        val sni = EsapGradientRanker.extractNormalizedSni(profile)
+        return EsapServerSample(
+            subscriptionId = sid,
+            subscriptionName = subName,
+            tag = tag,
+            sni = sni,
+            alive = success,
+            servicesChecked = 0,
+            servicesPassed = 0,
+            exitNodeChecked = false,
+            exitNodeOk = false,
+            speedMbps = speedMbps?.takeIf { it >= 0.0 },
+            latencyMs = latencyMs?.takeIf { it > 0L }
+        )
+    }
+
+    private fun flushSmartConnectEsap(
+        samples: MutableMap<String, EsapServerSample>,
+        networkContext: EsapNetworkContext,
+        mode: EsapMode,
+        allServers: List<Pair<String, ProfileItem>>,
+        regexMap: Map<String, String>
+    ) {
+        if (samples.isEmpty()) return
+        val batch = samples.values.toList()
+        samples.clear()
+        esapManager?.recordSmartConnectReport(
+            samples = batch,
+            networkContext = networkContext,
+            mode = mode,
+            serversForPrecompute = allServers,
+            groupRegexMap = regexMap
+        )
     }
 }
 

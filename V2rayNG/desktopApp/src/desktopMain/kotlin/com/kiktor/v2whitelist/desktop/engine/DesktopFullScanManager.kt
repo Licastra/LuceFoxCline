@@ -1,6 +1,10 @@
 package com.kiktor.v2whitelist.desktop.engine
 
 import com.kiktor.v2whitelist.core.config.UniversalConfigParser
+import com.kiktor.v2whitelist.core.domain.esap.EsapGradientRanker
+import com.kiktor.v2whitelist.core.domain.esap.EsapMode
+import com.kiktor.v2whitelist.core.domain.esap.EsapNetworkContext
+import com.kiktor.v2whitelist.core.domain.esap.EsapServerSample
 import com.kiktor.v2whitelist.core.domain.inspection.ServerFingerprint
 import com.kiktor.v2whitelist.core.domain.inspection.ServerInspectionCachePolicy
 import com.kiktor.v2whitelist.core.domain.inspection.ServerListEngine
@@ -51,7 +55,8 @@ import java.util.concurrent.atomic.AtomicLong
 enum class DesktopFullScanMode {
     FULL,
     VIP_PING,
-    VIP_FIND
+    VIP_FIND,
+    ALIVE_PING
 }
 
 data class DesktopFullScanUiState(
@@ -128,7 +133,8 @@ class DesktopFullScanManager(
     private val selectedGuidFlow: StateFlow<String?>,
     private val coreStateFlow: StateFlow<DesktopCoreState>,
     private val activeSocksPortProvider: () -> Int?,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val esapManager: DesktopEsapManager? = null
 ) {
     companion object {
         const val PREF_FULL_SCAN_CHECK_SERVICES = "pref_full_scan_check_services"
@@ -212,6 +218,14 @@ class DesktopFullScanManager(
     private var activeScanJob: Job? = null
     @Volatile
     private var flushLoopJob: Job? = null
+
+    private val activeEsapSamples = ConcurrentHashMap<String, EsapServerSample>()
+    @Volatile
+    private var activeEsapContext: EsapNetworkContext = EsapNetworkContext.BLACKLIST
+    @Volatile
+    private var activeEsapMode: EsapMode = EsapMode.STANDARD
+    @Volatile
+    private var activeEsapRegexMap: Map<String, String> = emptyMap()
 
     init {
         scope.launch(Dispatchers.Default) {
@@ -412,6 +426,43 @@ class DesktopFullScanManager(
         }
     }
 
+    private fun buildGroupRegexMap(customSubs: List<CustomSubData>): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        for (sub in customSubs) {
+            if (sub.groupRegex.isNotBlank()) {
+                map[sub.id] = sub.groupRegex
+                map[sub.name] = sub.groupRegex
+                map["custom_sub_${sub.id}"] = sub.groupRegex
+            }
+        }
+        return map
+    }
+
+    private fun buildEsapSample(
+        profile: ProfileItem,
+        info: ServerInspectionInfo,
+        subNameMap: Map<String, String>,
+        regexMap: Map<String, String>
+    ): EsapServerSample {
+        val sid = profile.subscriptionId.ifBlank { "__manual__" }
+        val subName = subNameMap[profile.subscriptionId] ?: sid
+        val tag = ServerTagResolver.resolveServerTag(profile.remarks, regexMap[profile.subscriptionId])
+        val sni = EsapGradientRanker.extractNormalizedSni(profile)
+        return EsapServerSample(
+            subscriptionId = sid,
+            subscriptionName = subName,
+            tag = tag,
+            sni = sni,
+            alive = info.alive,
+            servicesChecked = info.totalServicesCount,
+            servicesPassed = info.okServicesCount,
+            exitNodeChecked = info.endpointPassed != null,
+            exitNodeOk = info.endpointPassed == true,
+            speedMbps = null,
+            latencyMs = info.delayMs.takeIf { it > 0L }
+        )
+    }
+
     private fun buildSubscriptionNameMap(customSubs: List<CustomSubData>): Map<String, String> {
         val map = LinkedHashMap<String, String>()
         for (def in DefaultSubscriptions.PREPOPULATED_SUBS) {
@@ -480,6 +531,32 @@ class DesktopFullScanManager(
         )
     }
 
+    fun pingAliveNative(): Boolean {
+        val aliveGuids = serverRepo.serversFlow.value
+            .filter { (_, profile) -> inspectionStore.get(profile)?.alive == true }
+            .map { it.first }
+        if (aliveGuids.isEmpty()) {
+            GeekModeLogger.log("FullScan", "Список живых серверов пуст — нечего пинговать.")
+            return false
+        }
+        return startScanInternal(
+            targetGuids = aliveGuids,
+            mode = DesktopFullScanMode.ALIVE_PING,
+            stopAfterAliveCount = 0
+        )
+    }
+
+    fun togglePingAliveServers(): Boolean {
+        if (_scanState.value.isScanning) {
+            if (_scanState.value.mode == DesktopFullScanMode.ALIVE_PING) {
+                stopFullScan()
+                return true
+            }
+            return false
+        }
+        return pingAliveNative()
+    }
+
     fun findVipNative(): Boolean {
         val allCandidates = vipCandidateServersProvider()
         val currentVipSet = serverRepo.getVipServerGuids()
@@ -546,6 +623,20 @@ class DesktopFullScanManager(
             val endpointEffective = useCustomEndpointProvider() && customEpUrl.isNotEmpty()
             val checkServices = if (endpointEffective) false else _scanCheckServicesEnabled.value
 
+            val subsSnapshot = subscriptionsFlow.value
+            val subNameMap = buildSubscriptionNameMap(subsSnapshot)
+            val regexMap = buildGroupRegexMap(subsSnapshot)
+            val esapContext = EsapNetworkContext.fromInternetStatus(networkStatusProvider())
+            val esapMode = when {
+                endpointEffective -> EsapMode.EXIT_NODE
+                checkServices -> EsapMode.SERVICES
+                else -> EsapMode.STANDARD
+            }
+            activeEsapSamples.clear()
+            activeEsapContext = esapContext
+            activeEsapMode = esapMode
+            activeEsapRegexMap = regexMap
+
             val byGuid = allServerPairs.associateBy({ it.first }, { it.second })
             val rawPairs: List<Pair<String, ProfileItem>> = if (targetGuids != null) {
                 targetGuids.mapNotNull { g -> byGuid[g]?.let { g to it } }
@@ -565,10 +656,13 @@ class DesktopFullScanManager(
 
                     val vipSet = serverRepo.getVipServerGuids()
                     val vips = rawPairs.filter { it.first in vipSet }
-                    val regularShuffled = rawPairs.filterNot { it.first in vipSet }.shuffled()
-                    vips + regularShuffled
+                    val regular = rawPairs.filterNot { it.first in vipSet }
+                    val regularRanked = esapManager?.rankCandidates(regular, esapContext, esapMode, regexMap)
+                        ?: regular.shuffled()
+                    vips + regularRanked
                 }
-                DesktopFullScanMode.VIP_PING -> {
+                DesktopFullScanMode.VIP_PING,
+                DesktopFullScanMode.ALIVE_PING -> {
                     val fps = rawPairs.map { cachedByGuid[it.first]?.fingerprint ?: ServerFingerprint.compute(it.second) }
                     inspectionStore.removeByFingerprints(fps)
                     listRevisionFlow.update { it + 1 }
@@ -676,6 +770,9 @@ class DesktopFullScanManager(
                     }
 
                     inspectionStore.put(fp, baseInfo)
+                    if (mode == DesktopFullScanMode.FULL && !PersonalServersConfig.isPersonalServer(profile.subscriptionId)) {
+                        activeEsapSamples[guid] = buildEsapSample(profile, baseInfo, subNameMap, regexMap)
+                    }
                     if (baseInfo.alive && (baseInfo.fragMode == "tcp" || baseInfo.fragMode == "record")) {
                         applyFragmentTagIfNeeded(guid, profile, baseInfo.fragMode)
                     }
@@ -699,6 +796,9 @@ class DesktopFullScanManager(
                                         testedAtMs = System.currentTimeMillis()
                                     )
                                     inspectionStore.put(fp, updated)
+                                    if (mode == DesktopFullScanMode.FULL && !PersonalServersConfig.isPersonalServer(profile.subscriptionId)) {
+                                        activeEsapSamples[guid] = buildEsapSample(profile, updated, subNameMap, regexMap)
+                                    }
                                     if (mode == DesktopFullScanMode.VIP_FIND && passed) {
                                         serverRepo.addVipServer(guid, vipLimit)
                                         val added = vipAddedCounter.incrementAndGet()
@@ -775,6 +875,18 @@ class DesktopFullScanManager(
                             )
                         )
                         inspectionStore.flushToDisk()
+                        val esapBatch = activeEsapSamples.values.toList()
+                        activeEsapSamples.clear()
+                        if (esapBatch.isNotEmpty()) {
+                            esapManager?.recordFullScanReport(
+                                samples = esapBatch,
+                                networkContext = esapContext,
+                                mode = esapMode,
+                                interrupted = false,
+                                serversForPrecompute = allServerPairs,
+                                groupRegexMap = regexMap
+                            )
+                        }
                     }
                     GeekModeLogger.log("FullScan", "Скан ($mode) завершён: scanned=$finalDone, alive=$finalAlive, failed=$finalFailed")
                     listRevisionFlow.update { it + 1 }
@@ -804,6 +916,12 @@ class DesktopFullScanManager(
         V2WCoreScanner.stopFullScan()
 
         val cur = _scanState.value
+        val esapBatch = if (cur.mode == DesktopFullScanMode.FULL) {
+            activeEsapSamples.values.toList().also { activeEsapSamples.clear() }
+        } else emptyList()
+        val ctxCopy = activeEsapContext
+        val modeCopy = activeEsapMode
+        val regexCopy = activeEsapRegexMap
         scope.launch(Dispatchers.IO) {
             if (cur.mode == DesktopFullScanMode.FULL && cur.completedCount > 0) {
                 inspectionStore.setLastMeta(
@@ -818,6 +936,16 @@ class DesktopFullScanManager(
                         failedCount = cur.failedCount
                     )
                 )
+                if (esapBatch.isNotEmpty()) {
+                    esapManager?.recordFullScanReport(
+                        samples = esapBatch,
+                        networkContext = ctxCopy,
+                        mode = modeCopy,
+                        interrupted = true,
+                        serversForPrecompute = serverRepo.serversFlow.value,
+                        groupRegexMap = regexCopy
+                    )
+                }
             }
             inspectionStore.flushToDisk()
         }

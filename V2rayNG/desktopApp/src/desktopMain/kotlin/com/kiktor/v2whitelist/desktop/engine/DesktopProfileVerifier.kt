@@ -19,7 +19,8 @@ data class VerifyResult(
     val success: Boolean,
     val latencyMs: Long = -1L,
     val speedMbps: Double? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isAlive: Boolean = success
 )
 
 /**
@@ -59,7 +60,8 @@ object DesktopProfileVerifier {
         profile: ProfileItem,
         customEndpointUrl: String,
         xrayBinaryPath: String? = null,
-        timeoutMs: Long = 7000L
+        timeoutMs: Long = 7000L,
+        bindInterface: String? = null
     ): Pair<Boolean, Long> = withContext(Dispatchers.IO) {
         if (!isActive) return@withContext false to -1L
         val epTrimmed = customEndpointUrl.trim()
@@ -77,7 +79,8 @@ object DesktopProfileVerifier {
             logLevel = "none",
             bypassRussianServices = false,
             bypassPrivateIps = false,
-            customEndpointUrl = epTrimmed
+            customEndpointUrl = epTrimmed,
+            bindInterface = bindInterface?.trim()?.takeIf { it.isNotEmpty() }
         )
 
         var tempConfig: File? = null
@@ -140,6 +143,7 @@ object DesktopProfileVerifier {
         servicesToCheck: List<com.kiktor.v2whitelist.core.model.servicecheck.ServiceCheckItem> = emptyList(),
         speedOnlyMode: Boolean = false,
         preMeasuredLatencyMs: Long = 0L,
+        bindInterface: String? = null,
         onStatusUpdate: ((String) -> Unit)? = null
     ): VerifyResult = withContext(Dispatchers.IO) {
         if (!isActive) throw CancellationException("Верификация отменена")
@@ -182,7 +186,8 @@ object DesktopProfileVerifier {
             logLevel = "none",
             bypassRussianServices = false,
             bypassPrivateIps = false,
-            customEndpointUrl = singleChainEndpoint
+            customEndpointUrl = singleChainEndpoint,
+            bindInterface = bindInterface?.trim()?.takeIf { it.isNotEmpty() }
         )
 
         var tempConfig: File? = null
@@ -347,7 +352,8 @@ object DesktopProfileVerifier {
                             success = false,
                             latencyMs = latency,
                             speedMbps = mbps,
-                            errorMessage = "Скорость ниже минимального порога"
+                            errorMessage = "Скорость ниже минимального порога",
+                            isAlive = true
                         )
                     }
                     onStatusUpdate?.invoke("Профиль проверен ✔ · $formatted Мбит/с")
@@ -360,7 +366,8 @@ object DesktopProfileVerifier {
                     return@withContext VerifyResult(
                         success = false,
                         latencyMs = latency,
-                        errorMessage = "Не удалось подтвердить скорость ≥ $minSpeedMbps Мбит/с"
+                        errorMessage = "Не удалось подтвердить скорость ≥ $minSpeedMbps Мбит/с",
+                        isAlive = true
                     )
                 } else if (hasEndpoint && (speedOnlyMode || !endpointE2eCheckEnabled)) {
                     onStatusUpdate?.invoke("Проверка соединения через конечный узел…")

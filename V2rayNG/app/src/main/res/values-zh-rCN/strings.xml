@@ -520,6 +520,10 @@
     <string name="custom_sub_empty">暂无自定义订阅</string>
     <string name="custom_sub_added">已添加订阅</string>
     <string name="custom_sub_removed">已删除订阅</string>
+    <string name="custom_sub_duplicate_title">订阅已存在</string>
+    <string name="custom_sub_duplicate_msg">具有相同链接或镜像的订阅“%1$s”已存在。\n\n是否将其新镜像和参数合并到现有订阅，或取消创建？</string>
+    <string name="custom_sub_duplicate_merge">合并</string>
+    <string name="custom_sub_merged">已与现有订阅合并</string>
     <string name="title_last_update">上次更新: %s</string>
     <string name="title_last_update_never">从不</string>
     <string name="title_pref_check_update_now">立即检查更新</string>
@@ -556,6 +560,7 @@
     <string name="update_signature_failed">安全校验失败！安装包可能已损坏。</string>
     <string name="update_failed_installer">启动安装程序失败</string>
     <string name="update_failed_download">下载 APK 失败</string>
+    <string name="update_install_permission_required">请在设置中允许从此来源安装更新</string>
     <string name="about_app_description">ПроБел 是专为突破网络审查、限速和白名单管控打造的轻量高效客户端，提供稳定快速的连接体验。</string>
     <string name="about_app_license">开源协议: GNU GPLv3</string>
     <string name="about_app_tg_channel">Telegram 频道</string>
@@ -566,10 +571,10 @@
     <string name="onboarding_purpose_subtitle">选择您的主要使用场景。应用将自动配置合适的订阅源（可在设置中随时调整）。</string>
     <string name="scenario_vpn_title">1. 常规 VPN 翻墙</string>
     <string name="scenario_vpn_desc">用于访问被屏蔽的海外网站与社交媒体。
-包含: igareck 黑名单、KIZYAK、CYBERPORTAL、RKP、EtoneYa 等</string>
+包含: igareck 黑名单、CYBERPORTAL、RKP、EtoneYa 等</string>
     <string name="scenario_whitelist_title">2. 突破白名单模式 (防断网/防干扰)</string>
     <string name="scenario_whitelist_desc">用于区域断网、深度干扰或仅开放白名单时的网络连接。
-包含: zieng2、igareck、KIZYAK、CYBERPORTAL、AirLink、rjsxrd 等</string>
+包含: zieng2、igareck、CYBERPORTAL、AirLink、rjsxrd 等</string>
     <string name="scenario_youtube_title">3. YouTube 与流媒体加速</string>
     <string name="scenario_youtube_desc">用于加速并解锁 YouTube、流媒体与音乐服务。
 包含: EtoneYa YouTube、Music、Aetris</string>
@@ -634,6 +639,10 @@
     <string name="summary_pref_smart_failover_threshold">判定为卡顿的最低速率</string>
     <string name="title_pref_smart_failover_stall">低速持续时间 (秒)</string>
     <string name="summary_pref_smart_failover_stall">低速状态持续达到此时长则触发切换</string>
+    <string name="title_pref_vpn_killswitch">断网保护 (Killswitch)</string>
+    <string name="summary_pref_vpn_killswitch">节点断开时保持空 VPN 接口以防止流量直连泄漏（分流排除的应用仍正常直连）</string>
+    <string name="notification_killswitch_title">断网保护已激活</string>
+    <string name="notification_killswitch_content">当前节点不可用 — 已拦截直连流量，正在寻找可用节点…</string>
     <string name="failover_notification_title">已自动切换节点</string>
     <string name="failover_notification_content">原节点不可用，已自动连接至: %s</string>
     <string name="title_v2whitelist_settings">ПроБел 专属功能设置</string>
@@ -930,4 +939,25 @@
     <string name="summary_pref_sub_show_failed">当部分订阅更新失败时在主界面提示</string>
     <string name="title_pref_sub_show_elapsed">显示已过去时间</string>
     <string name="summary_pref_sub_show_elapsed">在更新时间旁附加已过去分钟数</string>
+
+    <string name="esap_open_dashboard_btn">打开 ASAP 面板</string>
+    <string name="esap_panel_title">ASAP</string>
+    <string name="esap_subtitle">按白名单/黑名单隔离统计订阅质量、地区标签、SNI 与稳定性</string>
+    <string name="esap_help_title">ASAP 工作原理</string>
+    <string name="esap_help_body">ASAP 综合评估可用率（贝叶斯平滑）、服务或出口节点通过率、实测速率、无故障时长（手动断开不扣分）与低权重延迟。\n\n白名单与黑名单数据严格隔离，权重后台预计算，确保优质订阅、地区与 SNI 优先排序。</string>
+    <string name="esap_clear_btn">重置</string>
+    <string name="esap_clear_confirm_title">清空 ASAP 历史？</string>
+    <string name="esap_clear_confirm_desc">所有累计权重、图表和报告将被删除。</string>
+    <string name="esap_context_wl">白名单 (WL)</string>
+    <string name="esap_context_bl">黑名单 (BL)</string>
+    <string name="esap_mode_standard">标准</string>
+    <string name="esap_mode_services">服务</string>
+    <string name="esap_mode_exit_node">出口节点</string>
+    <string name="esap_section_subscriptions">订阅评分</string>
+    <string name="esap_section_locations">地区 / 正则标签</string>
+    <string name="esap_section_sni">SNI 表现</string>
+    <string name="esap_section_reports">历史报告</string>
+    <string name="esap_empty_state">当前切片暂无数据。运行完整扫描或智能连接后，ASAP 将自动收集统计。</string>
+    <string name="esap_empty_section">暂无足够数据</string>
+    <string name="esap_samples_label">样本数</string>
 </resources>

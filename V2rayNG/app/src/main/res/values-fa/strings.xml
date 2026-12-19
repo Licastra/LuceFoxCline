@@ -563,6 +563,7 @@
     <string name="update_signature_failed">تایید امنیتی ناموفق بود! ممکن است فایل APK آسیب دیده باشد.</string>
     <string name="update_failed_installer">خطا در راه‌اندازی نصب‌کننده</string>
     <string name="update_failed_download">دانلود فایل APK ناموفق بود</string>
+    <string name="update_install_permission_required">اجازه نصب به‌روزرسانی‌ها از این منبع را در تنظیمات فعال کنید</string>
     <string name="about_app_description">برنامه ПроБел یک کلاینت سبک و بهینه‌سازی‌شده برای عبور از سانسور اینترنت، کاهش سرعت و محدودیت‌های لیست سفید با دسترسی سریع و پایدار است.</string>
     <string name="about_app_license">مجوز پروژه: GNU GPLv3</string>
     <string name="about_app_tg_channel">کانال تلگرام</string>
@@ -573,10 +574,10 @@
     <string name="onboarding_purpose_subtitle">سناریوی اصلی خود را انتخاب کنید. برنامه به‌طور خودکار اشتراک‌های مناسب را پیکربندی می‌کند (همیشه در تنظیمات قابل تغییر است).</string>
     <string name="scenario_vpn_title">۱. فیلترشکن استاندارد (VPN)</string>
     <string name="scenario_vpn_desc">برای دسترسی به سایت‌های مسدودشده و شبکه‌های اجتماعی.
-شامل: igareck، KIZYAK، CYBERPORTAL، RKP، EtoneYa</string>
+شامل: igareck، CYBERPORTAL، RKP، EtoneYa</string>
     <string name="scenario_whitelist_title">۲. دور زدن لیست سفید (ضد قطعی)</string>
     <string name="scenario_whitelist_desc">برای اتصال در شرایط قطعی اینترنت بین‌الملل، اختلال شدید یا وضعیت لیست سفید.
-شامل: zieng2، igareck، KIZYAK، CYBERPORTAL، AirLink، rjsxrd و سایرین</string>
+شامل: zieng2، igareck، CYBERPORTAL، AirLink، rjsxrd و سایرین</string>
     <string name="scenario_youtube_title">۳. یوتیوب و موسیقی</string>
     <string name="scenario_youtube_desc">برای افزایش سرعت و باز کردن یوتیوب و سرویس‌های استریم.
 شامل: EtoneYa YouTube، Music، Aetris</string>
@@ -641,6 +642,10 @@
     <string name="summary_pref_smart_failover_threshold">سرعتی که کمتر از آن اتصال کند تلقی می‌شود</string>
     <string name="title_pref_smart_failover_stall">مدت زمان توقف ترافیک (ثانیه)</string>
     <string name="summary_pref_smart_failover_stall">اگر سرعت کمتر از آستانه برای این مدت باقی بماند، سرور تعویض می‌شود</string>
+    <string name="title_pref_vpn_killswitch">کیل‌سوئیچ (نگه داشتن TUN هنگام قطع شدن)</string>
+    <string name="summary_pref_vpn_killswitch">در صورت از کار افتادن سرور، رابط VPN را باز نگه می‌دارد تا ترافیک به صورت مستقیم نشت نکند (برنامه‌های مستثنی همچنان بدون VPN کار می‌کنند)</string>
+    <string name="notification_killswitch_title">کیل‌سوئیچ فعال است</string>
+    <string name="notification_killswitch_content">سرور قطع شد — ترافیک مسدود است، در حال جستجوی سرور فعال…</string>
     <string name="failover_notification_title">تغییر خودکار سرور انجام شد</string>
     <string name="failover_notification_content">اتصال به دلیل قطعی به سرور جدید منتقل شد: %s</string>
     <string name="title_v2whitelist_settings">تنظیمات اختصاصی ПроБел</string>
@@ -930,4 +935,25 @@
     <string name="summary_pref_sub_show_failed">هشدار در صفحه اصلی هنگام خطای به‌روزرسانی اشتراک</string>
     <string name="title_pref_sub_show_elapsed">نمایش زمان سپری‌شده</string>
     <string name="summary_pref_sub_show_elapsed">نمایش دقایق سپری‌شده در کنار زمان به‌روزرسانی</string>
+
+    <string name="esap_open_dashboard_btn">باز کردن پنل ASAP</string>
+    <string name="esap_panel_title">ASAP</string>
+    <string name="esap_subtitle">تحلیل آماری و ابتکاری اشتراک‌ها، برچسب‌ها/مکان‌ها، SNI و پایداری (مجزا برای WL و BL)</string>
+    <string name="esap_help_title">نحوه کار ASAP</string>
+    <string name="esap_help_body">ASAP نرخ سرورهای سالم، موفقیت سرویس‌ها یا گره خروجی، سرعت واقعی اندازه‌گیری‌شده، زمان پایداری پیش از خطا (قطع دستی جریمه ندارد) و وزن کم پینگ را محاسبه می‌کند.\n\nداده‌های WL و BL کاملاً مجزا هستند و بهترین اشتراک‌ها، مکان‌ها و SNIها بدون لگ در بالای فهرست قرار می‌گیرند.</string>
+    <string name="esap_clear_btn">بازنشانی</string>
+    <string name="esap_clear_confirm_title">پاک کردن تاریخچه ASAP؟</string>
+    <string name="esap_clear_confirm_desc">تمامی وزن‌ها، نمودارها و گزارش‌های ذخیره‌شده حذف خواهند شد.</string>
+    <string name="esap_context_wl">WL (لیست سفید)</string>
+    <string name="esap_context_bl">BL (عادی)</string>
+    <string name="esap_mode_standard">عادی</string>
+    <string name="esap_mode_services">سرویس‌ها</string>
+    <string name="esap_mode_exit_node">گره خروجی</string>
+    <string name="esap_section_subscriptions">رتبه‌بندی اشتراک‌ها</string>
+    <string name="esap_section_locations">مکان‌ها / برچسب‌های Regex</string>
+    <string name="esap_section_sni">عملکرد SNI</string>
+    <string name="esap_section_reports">تاریخچه گزارش‌ها</string>
+    <string name="esap_empty_state">هنوز داده‌ای برای این برش وجود ندارد. یک اسکن کامل یا اتصال هوشمند اجرا کنید.</string>
+    <string name="esap_empty_section">داده کافی نیست</string>
+    <string name="esap_samples_label">نمونه</string>
 </resources>

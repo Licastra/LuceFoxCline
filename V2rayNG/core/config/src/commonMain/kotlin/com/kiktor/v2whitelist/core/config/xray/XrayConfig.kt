@@ -5,15 +5,36 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class XrayApiConfig(
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    val tag: String = "api",
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    val services: List<String> = listOf("HandlerService", "RoutingService")
+)
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class XrayConfig(
     val log: XrayLog = XrayLog(),
+    val api: XrayApiConfig? = null,
     val inbounds: List<XrayInbound> = emptyList(),
     val outbounds: List<XrayOutbound> = emptyList(),
     val routing: XrayRouting = XrayRouting(),
-    val dns: XrayDns? = null
+    val dns: XrayDns? = null,
+    val fakedns: List<XrayFakeDnsEntry>? = null
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class XrayFakeDnsEntry(
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    val ipPool: String = "198.18.0.0/15",
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    val poolSize: Int = 65535
 )
 
 @Serializable
@@ -38,7 +59,8 @@ data class InboundSettings(
     val auth: String = "noauth",
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val udp: Boolean = true,
-    val accounts: List<SocksAccount>? = null
+    val accounts: List<SocksAccount>? = null,
+    val address: String? = null
 )
 
 @Serializable
@@ -54,6 +76,7 @@ data class InboundSniffing(
     val enabled: Boolean = true,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val destOverride: List<String> = listOf("http", "tls", "quic", "fakedns"),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val routeOnly: Boolean = false
 )
 
@@ -142,7 +165,8 @@ data class SockoptSettings(
     val dialerProxy: String? = null,
     val tcpKeepAliveInterval: Int? = null,
     val mark: Int? = null,
-    @SerialName("interface") val bindInterface: String? = null
+    @SerialName("interface") val bindInterface: String? = null,
+    val domainStrategy: String? = null
 )
 
 @Serializable
@@ -266,10 +290,25 @@ data class XrayMux(
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
+data class XrayBalancerStrategy(
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    val type: String = "random"
+)
+
+@Serializable
+data class XrayBalancer(
+    val tag: String,
+    val selector: List<String>,
+    val strategy: XrayBalancerStrategy? = null
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
 data class XrayRouting(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val domainStrategy: String = "IPIfNonMatch",
-    val rules: List<XrayRule> = emptyList()
+    val rules: List<XrayRule> = emptyList(),
+    val balancers: List<XrayBalancer>? = null
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -277,7 +316,9 @@ data class XrayRouting(
 data class XrayRule(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val type: String = "field",
-    val outboundTag: String,
+    val outboundTag: String? = null,
+    val balancerTag: String? = null,
+    val inboundTag: List<String>? = null,
     val ip: List<String>? = null,
     val domain: List<String>? = null,
     val port: String? = null,
@@ -285,6 +326,20 @@ data class XrayRule(
 )
 
 @Serializable
+data class XrayDnsServerObject(
+    val address: String,
+    val port: Int? = null,
+    val domains: List<String>? = null,
+    val expectIPs: List<String>? = null
+)
+
+@Serializable
 data class XrayDns(
-    val servers: List<String> = listOf("1.1.1.1", "8.8.8.8")
+    val hosts: Map<String, String>? = null,
+    val servers: List<JsonElement> = listOf(JsonPrimitive("1.1.1.1"), JsonPrimitive("8.8.8.8"))
+)
+
+@Serializable
+data class MultiTunnelOutboundsPayload(
+    val outbounds: List<XrayOutbound>
 )

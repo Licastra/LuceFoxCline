@@ -30,6 +30,8 @@ import libv2ray.CoreController
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicInteger
 import com.kiktor.v2whitelist.core.model.ProfileItem
+import com.kiktor.v2whitelist.core.subscription.defaults.SubscriptionDeduplicator
+import com.kiktor.v2whitelist.helper.LegacySubBackupRecovery
 
 typealias CustomSubData = com.kiktor.v2whitelist.core.subscription.model.CustomSubData
 
@@ -48,7 +50,11 @@ object SubscriptionHelper {
     const val SCENARIO_BLACKLIST = com.kiktor.v2whitelist.core.subscription.model.CustomSubData.SCENARIO_BLACKLIST
     const val SCENARIO_YOUTUBE = com.kiktor.v2whitelist.core.subscription.model.CustomSubData.SCENARIO_YOUTUBE
 
+    private const val PREF_REMOTE_DEFAULTS_CACHE = "pref_remote_defaults_cache_json"
+    private const val PREF_REMOTE_DEFAULTS_LAST_SYNC = "pref_remote_defaults_last_sync_ms"
+
     private val updateMutex = Mutex()
+    private val isSyncingRemoteDefaults = java.util.concurrent.atomic.AtomicBoolean(false)
 
     internal fun shouldAllowDirect(onlyViaVpn: Boolean, allowDirectViaSystemVpn: Boolean): Boolean =
         !onlyViaVpn || allowDirectViaSystemVpn
@@ -203,7 +209,7 @@ object SubscriptionHelper {
 
         // Версионированная миграция предустановленных подписок:
         // Полное очищение устаревших def_* подписок и серверов при 100% сохранении пользовательских кастомных подписок
-        val CURRENT_DEFAULTS_VERSION = 3
+        val CURRENT_DEFAULTS_VERSION = 4
         val currentDefaultsVersion = MmkvManager.decodeSettingsInt("pref_defaults_version_v2", 1)
 
         if (currentDefaultsVersion < CURRENT_DEFAULTS_VERSION) {
@@ -212,6 +218,7 @@ object SubscriptionHelper {
             val allDeprecated = obsoleteDefIds + setOf(
                 "def_cid_white", "def_bywarm_rser", "def_vsevj_obwl",
                 "def_zieng2", "def_kizyak_white", "def_kizyak_white_v6", "def_kizyak_black",
+                "def_kizyak_v7", "def_kizyak_v6", "def_kizyak_v6_bl", "def_kizyak_v8",
                 "def_hiztin_gribi", "def_cyberportal_cp002", "def_cyberportal_cp035",
                 "def_cyberportal_cp006", "def_cyberportal_cp008", "def_airlink_whitelist",
                 "def_etoneya_gemini", "def_etoneya_ytm", "def_mifa_bobrik", "def_igareck_white"
@@ -231,36 +238,25 @@ object SubscriptionHelper {
             MmkvManager.encodeSettings("pref_defaults_version_v2", CURRENT_DEFAULTS_VERSION)
         }
 
-        for (defaultSub in DefaultSubscriptions.PREPOPULATED_SUBS) {
-            // Если пользователь явно удалил эту подписку, никогда не воскрешаем её
-            if (removedSubIds.contains(defaultSub.id)) {
-                continue
-            }
-
-            val existing = customSubs.find { it.id == defaultSub.id }
-            if (existing == null) {
-                Log.d(AppConfig.TAG, "Pre-populating subscription: ${defaultSub.name}")
-                customSubs.add(defaultSub)
-                changed = true
-            } else {
-                if (existing.name != defaultSub.name) {
-                    existing.name = defaultSub.name
-                    changed = true
-                }
-                if (existing.groupRegex != defaultSub.groupRegex) {
-                    Log.d(AppConfig.TAG, "Updating groupRegex for ${defaultSub.name}: '${existing.groupRegex}' -> '${defaultSub.groupRegex}'")
-                    existing.groupRegex = defaultSub.groupRegex
-                    changed = true
-                }
-                if (existing.url != defaultSub.url) {
-                    existing.url = defaultSub.url
-                    changed = true
-                }
-                if (existing.targetScenarios != defaultSub.targetScenarios) {
-                    existing.targetScenarios = defaultSub.targetScenarios
-                    changed = true
-                }
-            }
+        val cachedManifest = MmkvManager.decodeSettingsString(PREF_REMOTE_DEFAULTS_CACHE)
+            ?.let { com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.parseAndValidateManifest(it) }
+        val defaultsToMerge = cachedManifest ?: DefaultSubscriptions.PREPOPULATED_SUBS
+        val mergeResult = com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.mergeSubscriptions(
+            currentSubs = customSubs,
+            defaults = defaultsToMerge,
+            removedSubIds = removedSubIds,
+            isRemoteAuthoritative = (cachedManifest != null)
+        )
+        if (mergeResult.changed) {
+            customSubs.clear()
+            customSubs.addAll(mergeResult.subscriptions)
+            changed = true
+        }
+        for (deletedId in mergeResult.deletedDefaultIds) {
+            val subGuid = "custom_sub_$deletedId"
+            MmkvManager.removeSubscription(subGuid)
+            MmkvManager.removeServerViaSubid(subGuid)
+            MmkvManager.removeServerViaSubid(deletedId)
         }
         if (changed) {
             MmkvManager.encodeSettings(AppConfig.PREF_CUSTOM_SUB_URLS, com.kiktor.v2whitelist.util.JsonUtil.toJson(customSubs))
@@ -306,6 +302,84 @@ object SubscriptionHelper {
     }
 
     /**
+     * Раз в 24 часа фоново скачивает `subscriptions.json` с GitHub (или зеркал)
+     * и применяет изменения для дефолтных подписок, не затронутых пользователем вручную.
+     */
+    suspend fun syncRemoteDefaultsIfDue(
+        context: Context,
+        force: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        val nowMs = System.currentTimeMillis()
+        val lastSyncMs = MmkvManager.decodeSettingsString(PREF_REMOTE_DEFAULTS_LAST_SYNC)?.toLongOrNull() ?: 0L
+        if (!force && !com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.isSyncDue(lastSyncMs, nowMs)) {
+            return@withContext false
+        }
+        if (!isSyncingRemoteDefaults.compareAndSet(false, true)) {
+            return@withContext false
+        }
+        try {
+            val appCtx = context.applicationContext
+            val fetched = withSubscriptionProxy(appCtx, isStartup = true) { proxy ->
+                var found: Pair<String, List<CustomSubData>>? = null
+                for (mirror in com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.MANIFEST_MIRROR_URLS) {
+                    val raw = runCatching {
+                        if (proxy.socksPort > 0) {
+                            com.kiktor.v2whitelist.util.HttpUtil.getUrlContentViaSocks(mirror, null, 8000, proxy.socksPort)
+                        } else {
+                            com.kiktor.v2whitelist.util.HttpUtil.getUrlContentWithUserAgent(mirror, null, 8000, proxy.httpPort)
+                        }
+                    }.getOrNull().orEmpty()
+                    val parsed = com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync
+                        .parseAndValidateManifest(raw)
+                    if (parsed != null) {
+                        found = raw to parsed
+                        break
+                    }
+                }
+                found
+            } ?: return@withContext false
+
+            val (rawManifest, remoteDefaults) = fetched
+            MmkvManager.encodeSettings(PREF_REMOTE_DEFAULTS_CACHE, rawManifest)
+            MmkvManager.encodeSettings(PREF_REMOTE_DEFAULTS_LAST_SYNC, nowMs.toString())
+
+            val customSubs = loadCustomSubs()
+            val removedSubIds = getRemovedSubIds()
+            val mergeResult = com.kiktor.v2whitelist.core.subscription.defaults.RemoteDefaultSubscriptionsSync.mergeSubscriptions(
+                currentSubs = customSubs,
+                defaults = remoteDefaults,
+                removedSubIds = removedSubIds,
+                isRemoteAuthoritative = true
+            )
+
+            if (mergeResult.changed) {
+                MmkvManager.encodeSettings(
+                    AppConfig.PREF_CUSTOM_SUB_URLS,
+                    com.kiktor.v2whitelist.util.JsonUtil.toJson(mergeResult.subscriptions)
+                )
+                for (deletedId in mergeResult.deletedDefaultIds) {
+                    val subGuid = "custom_sub_$deletedId"
+                    MmkvManager.removeSubscription(subGuid)
+                    MmkvManager.removeServerViaSubid(subGuid)
+                    MmkvManager.removeServerViaSubid(deletedId)
+                }
+                setupCustomSubscriptions(appCtx)
+                MessageUtil.sendMsg2UI(appCtx, AppConfig.MSG_STATE_RELOAD_SERVER_LIST, "")
+                GeekModeLogger.log(
+                    "Subscriptions",
+                    "Синхронизация subscriptions.json: всего=${mergeResult.subscriptions.size}, удалено=${mergeResult.deletedDefaultIds.size}"
+                )
+            }
+            true
+        } catch (e: Exception) {
+            GeekModeLogger.log("Subscriptions", "Не удалось синхронизировать subscriptions.json: ${e.message}")
+            false
+        } finally {
+            isSyncingRemoteDefaults.set(false)
+        }
+    }
+
+    /**
      * Настраивает кастомные подписки из MMKV.
      */
     private suspend fun setupCustomSubscriptions(context: Context) {
@@ -347,20 +421,40 @@ object SubscriptionHelper {
         val json = MmkvManager.decodeSettingsString(AppConfig.PREF_CUSTOM_SUB_URLS)
         if (json.isNullOrEmpty()) return emptyList()
         return try {
-            val subs = com.kiktor.v2whitelist.util.JsonUtil.fromJson(json, Array<CustomSubData>::class.java)?.toList() ?: emptyList()
+            val parsed = LegacySubBackupRecovery.parseCustomSubArray(json)
+            val subs = parsed.items
+            var needsPersist = parsed.modifiedOrSanitized
+
             // Подтягиваем дефолтные сценарии для подписок, где сценарии еще не были назначены, и сбрасываем время у отключенных
             subs.forEach { sub ->
-                if (!sub.enabled) {
+                if (!sub.enabled && (sub.lastUpdated != 0L || sub.lastUpdateFailed)) {
                     sub.lastUpdated = 0L
                     sub.lastUpdateFailed = false
+                    needsPersist = true
                 }
                 if (sub.targetScenarios.isEmpty()) {
                     val defaultMatch = DefaultSubscriptions.PREPOPULATED_SUBS.find { it.id == sub.id }
                     if (defaultMatch != null && defaultMatch.targetScenarios.isNotEmpty()) {
                         sub.targetScenarios = defaultMatch.targetScenarios
+                        needsPersist = true
                     }
                 }
-                sub.targetScenarios = CustomSubData.normalizeScenarios(sub.targetScenarios)
+                val normalized = CustomSubData.normalizeScenarios(sub.targetScenarios)
+                if (normalized != sub.targetScenarios) {
+                    sub.targetScenarios = normalized
+                    needsPersist = true
+                }
+            }
+
+            if (needsPersist) {
+                if (subs.isNotEmpty()) {
+                    MmkvManager.encodeSettings(
+                        AppConfig.PREF_CUSTOM_SUB_URLS,
+                        com.kiktor.v2whitelist.util.JsonUtil.toJson(subs)
+                    )
+                } else {
+                    MmkvManager.removeSettings(AppConfig.PREF_CUSTOM_SUB_URLS)
+                }
             }
             subs
         } catch (e: Exception) {
@@ -492,31 +586,18 @@ object SubscriptionHelper {
         MmkvManager.encodeSettings(AppConfig.PREF_ONBOARDING_PURPOSE_SHOWN, true)
 
         val removedIds = getRemovedSubIds()
-        val rawJson = MmkvManager.decodeSettingsString(AppConfig.PREF_CUSTOM_SUB_URLS)
-        val customSubs = if (rawJson.isNullOrEmpty()) {
-            mutableListOf()
-        } else {
-            try {
-                (com.kiktor.v2whitelist.util.JsonUtil.fromJson(rawJson, Array<CustomSubData>::class.java)?.toMutableList()
-                    ?: mutableListOf())
-            } catch (_: Exception) {
-                mutableListOf()
-            }
-        }
+        val customSubs = loadCustomSubs().toMutableList()
         var customSubsChanged = false
-
-        for (sub in customSubs) {
-            val normalized = CustomSubData.normalizeScenarios(sub.targetScenarios)
-            if (normalized != sub.targetScenarios) {
-                sub.targetScenarios = normalized
-                customSubsChanged = true
-            }
-        }
 
         if (needRedesignMigration) {
             for (defaultSub in DefaultSubscriptions.PREPOPULATED_SUBS) {
                 if (removedIds.contains(defaultSub.id)) continue
-                val existing = customSubs.find { it.id == defaultSub.id }
+                val existing = SubscriptionDeduplicator.findDuplicate(
+                    candidateId = defaultSub.id,
+                    candidateUrl = defaultSub.url,
+                    existing = customSubs,
+                    defaults = DefaultSubscriptions.PREPOPULATED_SUBS
+                )
                 if (existing == null) {
                     customSubs.add(defaultSub.copy(enabled = true))
                     customSubsChanged = true
@@ -525,7 +606,7 @@ object SubscriptionHelper {
                     customSubsChanged = true
                 }
 
-                val guid = "custom_sub_${defaultSub.id}"
+                val guid = "custom_sub_${existing?.id ?: defaultSub.id}"
                 val storedSub = MmkvManager.decodeSubscription(guid)
                 if (storedSub != null && !storedSub.enabled) {
                     storedSub.enabled = true
@@ -601,6 +682,13 @@ object SubscriptionHelper {
                 }
             }
 
+            val selectedServerRecord = MmkvManager.getSelectServer()?.let { guid ->
+                MmkvManager.decodeServerConfig(guid)?.let { p ->
+                    val netKey = "${p.configType.name}:${p.server.orEmpty().trim().lowercase()}:${p.serverPort.orEmpty().trim()}:${p.password.orEmpty().trim()}"
+                    Triple(guid, "${p.server}|${p.serverPort}|${p.remarks}", netKey)
+                }
+            }
+
             if (vipRecords.isNotEmpty()) {
                 Log.i(AppConfig.TAG, "updateSubscription: снимок кэша топ-серверов: ${vipRecords.size} серверов")
             }
@@ -608,7 +696,7 @@ object SubscriptionHelper {
             val onlyViaVpn = MmkvManager.decodeSettingsBool(AppConfig.PREF_UPDATE_SUB_ONLY_VIA_VPN, false)
 
             // Если обнаружен висящий tun-интерфейс, но сервис не работает и системного VPN нет — это зомби!
-            if (NetworkManager.hasTunInterface() && !V2RayServiceManager.isRunning() && !NetworkManager.isSystemVpnTransport(context)) {
+            if (NetworkManager.hasTunInterface() && !V2RayServiceManager.isRunning() && !NetworkManager.isSystemVpnTransport(context) && !V2RayServiceManager.isKillswitchHoldActive()) {
                 Log.w(AppConfig.TAG, "updateSubscription: Detected lingering zombie TUN interface before update, cleaning up...")
                 V2RayServiceManager.forceCleanupZombieVpn(context)
             }
@@ -752,8 +840,9 @@ object SubscriptionHelper {
             // Строим индекс identity → newGuid для быстрого поиска.
             // MMKV — memory-mapped, декодинг 300+ профилей занимает ~20мс.
             // ══════════════════════════════════════════════════════════════════════
-            if (lastServerIdentity != null || vipRecords.isNotEmpty()) {
+            if (lastServerIdentity != null || vipRecords.isNotEmpty() || selectedServerRecord != null) {
                 val updatedServers = MmkvManager.decodeServerList()
+                val updatedSet = updatedServers.toSet()
                 val identityIndex = mutableMapOf<String, String>() // "server|port|remarks" → newGuid
                 val networkIndex = mutableMapOf<String, String>()  // "type:server:port:password" → newGuid
                 for (guid in updatedServers) {
@@ -777,9 +866,20 @@ object SubscriptionHelper {
                     }
                 }
 
+                // ── Ремаппим выбранный сервер (selectedServer) ──
+                if (selectedServerRecord != null) {
+                    val (oldGuid, exactKey, netKey) = selectedServerRecord
+                    if (!updatedSet.contains(oldGuid)) {
+                        val newGuid = identityIndex[exactKey] ?: networkIndex[netKey]
+                        if (newGuid != null) {
+                            MmkvManager.setSelectServer(newGuid)
+                            Log.i(AppConfig.TAG, "updateSubscription: selectedServer ремаппирован → $newGuid")
+                        }
+                    }
+                }
+
                 // ── Ремаппим VIP-кэш ──
                 if (vipRecords.isNotEmpty()) {
-                    val updatedSet = updatedServers.toSet()
                     val remapped = mutableListOf<String>()
                     for ((oldGuid, exactKey, netKey) in vipRecords) {
                         if (updatedSet.contains(oldGuid)) {
@@ -825,6 +925,7 @@ object SubscriptionHelper {
             }
 
             MessageUtil.sendMsg2UI(context, AppConfig.MSG_STATE_RELOAD_SERVER_LIST, "")
+            AndroidEsapManager.precomputeAllAsync(context)
         } finally {
             updateMutex.unlock()
         }

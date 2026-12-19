@@ -297,6 +297,10 @@
     <string name="summary_pref_smart_failover_threshold">Запускает экспресс-проверку если входящий трафик упал ниже порога при наличии исходящего. По умолчанию: 3 КБ/с</string>
     <string name="title_pref_smart_failover_stall">Время фиксации затыка (секунд)</string>
     <string name="summary_pref_smart_failover_stall">Сколько секунд должен длиться затык трафика перед запуском проверки. По умолчанию: 3с</string>
+    <string name="title_pref_vpn_killswitch">Killswitch (удерживать TUN при обрыве)</string>
+    <string name="summary_pref_vpn_killswitch">При сбое сервера не закрывает VPN-интерфейс, блокируя утечку трафика напрямую (исключённые приложения продолжают идти мимо VPN)</string>
+    <string name="notification_killswitch_title">Killswitch активен</string>
+    <string name="notification_killswitch_content">Сервер недоступен — трафик заблокирован, поиск рабочего сервера…</string>
     <string name="failover_notification_title">Связь с сервером потеряна</string>
     <string name="failover_notification_content">Ищем новый сервер и переподключаемся...</string>
     <!-- LUCEFOX: branded settings header -->
@@ -548,6 +552,8 @@
     <string name="location_filter_mode_exclude_hint">Выбранные локации НЕ будут использоваться</string>
     <string name="location_filter_mode_whitelist_hint">Только выбранные локации будут использоваться</string>
     <string name="location_filter_locations_title">Локации</string>
+    <string name="location_filter_sort_count">По серверам</string>
+    <string name="location_filter_sort_alpha">По алфавиту</string>
     <string name="location_filter_empty">Нет доступных локаций. Обновите подписку.</string>
     <string name="location_filter_server_count">Серверов: %d</string>
     <string name="location_filter_unknown">Неизвестные</string>
@@ -693,6 +699,10 @@
     <string name="custom_sub_empty">Нет добавленных подписок</string>
     <string name="custom_sub_added">Подписка добавлена</string>
     <string name="custom_sub_removed">Подписка удалена</string>
+    <string name="custom_sub_duplicate_title">Подписка уже существует</string>
+    <string name="custom_sub_duplicate_msg">Подписка «%1$s» с таким же URL или зеркалом уже добавлена.\n\nОбъединить новые зеркала и параметры с существующей подпиской или отменить создание?</string>
+    <string name="custom_sub_duplicate_merge">Объединить</string>
+    <string name="custom_sub_merged">Объединено с существующей подпиской</string>
 
     <!-- Update Dialog & OTA Notifications -->
     <string name="update_dialog_title">Доступна новая версия</string>
@@ -702,6 +712,7 @@
     <string name="update_signature_failed">Проверка подписи не удалась! Файл поврежден или модифицирован.</string>
     <string name="update_failed_installer">Не удалось запустить установщик</string>
     <string name="update_failed_download">Не удалось скачать файл обновления</string>
+    <string name="update_install_permission_required">Разрешите установку обновлений из этого источника в настройках</string>
 
     <!-- About Screen & Dialog -->
     <string name="about_app_description">ПроБел представляет собой минималистичный и оптимизированный клиент. Главная цель проекта — обеспечить надежный обход ТСПУ (технических средств противодействия угрозам) и глушилок мобильной связи, предоставляя быстрый и бесперебойный доступ.</string>
@@ -718,9 +729,9 @@
     <string name="scenario_auto_title">0. Авто (Рекомендуется)</string>
     <string name="scenario_auto_desc">Умное переключение под сеть: быстрый обычный VPN на Wi-Fi и домашнем интернете, автоматический переход на Белые списки при глушилках и изоляции.</string>
     <string name="scenario_vpn_title">1. Просто VPN</string>
-    <string name="scenario_vpn_desc">Для доступа к заблокированным сайтам и соцсетям.\nВключает: igareck ЧС, КIЗЯК ЧС, CYBERPORTAL ЧС, RKP ЧС, ЭтоНеЯ ЧС</string>
+    <string name="scenario_vpn_desc">Для доступа к заблокированным сайтам и соцсетям.\nВключает: igareck ЧС, CYBERPORTAL ЧС, RKP ЧС, ЭтоНеЯ ЧС</string>
     <string name="scenario_whitelist_title">2. Обход белых списков (БС)</string>
-    <string name="scenario_whitelist_desc">Для работы при глушилках и изоляции интернета.\nВключает: zieng2, КIЗЯК БС (обе), CYBERPORTAL БС, ЭтоНеЯ БС</string>
+    <string name="scenario_whitelist_desc">Для работы при глушилках и изоляции интернета.\nВключает: zieng2, CYBERPORTAL БС, RKP БС, ЭтоНеЯ БС</string>
     <string name="scenario_youtube_title">3. YouTube и Музыка</string>
     <string name="scenario_youtube_desc">Для ускорения и обхода замедления YouTube (больше под черные списки).\nВключает: ЭтоНеЯ YouTube, Музыка, Aetris</string>
     <string name="scenario_keep_title">4. Оставить как есть</string>
@@ -1074,6 +1085,10 @@
     <string name="server_list_switch_check_services">Проверять сервисы при сканировании</string>
     <string name="server_list_switch_services_disabled_by_endpoint">Проверка сервисов отключена (активен конечный узел)</string>
     <string name="server_list_smart_connect_busy">Идёт поиск сервера…</string>
+    <string name="server_list_btn_ping_alive">Пинг живых</string>
+    <string name="server_list_pinging_alive">Пингуем живые серверы…</string>
+    <string name="server_list_no_alive">Нет рабочих серверов для пинга</string>
+    <string name="server_list_share_chooser">Поделиться сервером</string>
     <string name="server_list_btn_stop_vip">Остановить</string>
     <string name="server_list_btn_disconnect">Отключиться</string>
     <string name="server_list_long_press_hint">Подсказка: зажмите сервер для быстрого подключения</string>
@@ -1113,4 +1128,33 @@
     <string name="mode_services_toggle_desc">Перед подключением проверяет, что через сервер реально открываются выбранные сайты и приложения (Telegram, YouTube, AI и др.).</string>
     <string name="mode_services_configure_btn">Выбрать сервисы (%1$d/%2$d)</string>
     <string name="mode_services_disabled_by_endpoint">Отключено, пока активен конечный узел — трафик идёт через ваш сервер.</string>
+
+    <string name="title_pref_multi_tunnel_enabled">Мульти-туннель (Hot-Standby)</string>
+    <string name="summary_pref_multi_tunnel_enabled">Держит резервные серверы в фоне для мгновенного failover и ручного переключения без рестарта Xray/TUN (с Конечным узлом дополнительно сохраняет IP)</string>
+    <string name="title_pref_multi_tunnel_count">Количество туннелей в пуле</string>
+    <string name="multi_tunnel_count_2">2 туннеля (1 активный + 1 резерв)</string>
+    <string name="multi_tunnel_count_3">3 туннеля (1 активный + 2 резерва)</string>
+    <string name="title_pref_multi_tunnel_auto_replenish">Автопоиск нового резерва</string>
+    <string name="summary_pref_multi_tunnel_auto_replenish">Автоматически добирает новый резервный сервер после переключения или отказа текущего резерва</string>
+
+    <string name="esap_open_dashboard_btn">Открыть панель ЭСАП</string>
+    <string name="esap_panel_title">ЭСАП</string>
+    <string name="esap_subtitle">Эвристическо-статистический анализ подписок, локаций/тегов, SNI и стабильности (раздельно для БС и ЧС)</string>
+    <string name="esap_help_title">Как работает ЭСАП</string>
+    <string name="esap_help_body">ЭСАП учитывает долю рабочих узлов (со сглаживанием), прохождение сервисов или Конечного узла, реально замеренную скорость, время жизни до отказа (ручное отключение не штрафует) и минимальный вес пинга.\n\nСтатистика БС и ЧС хранится строго отдельно, а лучшие подписки, локации и SNI плавно поднимаются вверх списка заранее без лагов.</string>
+    <string name="esap_clear_btn">Сбросить</string>
+    <string name="esap_clear_confirm_title">Очистить историю ЭСАП?</string>
+    <string name="esap_clear_confirm_desc">Все накопленные веса, графики и отчёты будут удалены.</string>
+    <string name="esap_context_wl">БС (Белые списки)</string>
+    <string name="esap_context_bl">ЧС (Обычный)</string>
+    <string name="esap_mode_standard">Обычный</string>
+    <string name="esap_mode_services">Сервисы</string>
+    <string name="esap_mode_exit_node">Конечный узел</string>
+    <string name="esap_section_subscriptions">Рейтинг подписок</string>
+    <string name="esap_section_locations">Локации / regex-теги</string>
+    <string name="esap_section_sni">Эффективность SNI</string>
+    <string name="esap_section_reports">История отчётов</string>
+    <string name="esap_empty_state">Данных для этого среза пока нет. Выполните полное сканирование или обычное подключение — ЭСАП соберёт статистику автоматически.</string>
+    <string name="esap_empty_section">Пока недостаточно данных</string>
+    <string name="esap_samples_label">Замеров</string>
 </resources>

@@ -46,6 +46,9 @@ object NotificationManager {
     @Volatile
     private var isNetworkOffline: Boolean = false
 
+    @Volatile
+    private var isKillswitchHold: Boolean = false
+
     /** Live speed in bytes/sec: Pair(rx, tx). Collected by GeekModeViewModel. */
     val speedFlow = kotlinx.coroutines.flow.MutableSharedFlow<Pair<Double, Double>>(replay = 1, extraBufferCapacity = 8)
 
@@ -81,12 +84,21 @@ object NotificationManager {
                 var proxyUpSum = 0L
                 var proxyDownSum = 0L
                 val text = StringBuilder()
+                val activeTags = LinkedHashSet<String>()
+                outboundTags?.let { activeTags.addAll(it) }
+                activeTags.addAll(AndroidMultiTunnelManager.activeChainTags())
                 val allStatsTags = buildList {
-                    outboundTags?.let { addAll(it) }
+                    addAll(activeTags)
                     add(AppConfig.TAG_DIRECT)
                 }
                 val stats = V2RayServiceManager.queryOutboundTrafficStats(allStatsTags)
-                outboundTags?.forEach {
+                for ((pair, _) in stats) {
+                    val tag = pair.first
+                    if (tag.startsWith(com.kiktor.v2whitelist.core.domain.multitunnel.MultiTunnelConstants.CHAIN_TAG_PREFIX)) {
+                        activeTags.add(tag)
+                    }
+                }
+                activeTags.forEach {
                     val up = stats[it to AppConfig.UPLINK] ?: 0L
                     val down = stats[it to AppConfig.DOWNLINK] ?: 0L
                     if (up + down > 0) {
@@ -268,15 +280,45 @@ object NotificationManager {
      * Cancels the notification.
      */
     fun cancelNotification() {
-        val service = getService() ?: return
-        service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        val service = getService()
+        if (service != null) {
+            service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        } else {
+            runCatching {
+                val nm = com.kiktor.v2whitelist.AngApplication.application
+                    .getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                nm?.cancel(NOTIFICATION_ID)
+            }
+        }
 
         mBuilder = null
         speedNotificationJob?.cancel()
         speedNotificationJob = null
         mNotificationManager = null
         isNetworkOffline = false
+        isKillswitchHold = false
         currentServerRemarks = ""
+    }
+
+    /**
+     * Обновляет постоянное уведомление VPN при активном Killswitch (удержание пустого TUN).
+     */
+    fun setKillswitchHoldState(active: Boolean) {
+        isKillswitchHold = active
+        if (!active) return
+        val service = getService() ?: return
+        speedNotificationJob?.cancel()
+        speedNotificationJob = null
+        if (mBuilder == null) {
+            showNotification(null, service)
+        }
+        val builder = mBuilder ?: return
+        val title = service.getString(R.string.notification_killswitch_title)
+        val content = service.getString(R.string.notification_killswitch_content)
+        builder.setContentTitle(title)
+        builder.setContentText(content)
+        builder.setStyle(NotificationCompat.BigTextStyle().bigText(content))
+        getNotificationManager(service)?.notify(NOTIFICATION_ID, builder.build())
     }
 
     private fun applyOfflineStyleToBuilder(service: Service, builder: NotificationCompat.Builder) {
@@ -300,6 +342,10 @@ object NotificationManager {
         val builder = mBuilder ?: return
         if (!V2RayServiceManager.isRunning()) return
 
+        if (isKillswitchHold) {
+            setKillswitchHoldState(true)
+            return
+        }
         if (offline) {
             applyOfflineStyleToBuilder(service, builder)
         } else {
@@ -400,14 +446,26 @@ object NotificationManager {
     }
 
     /**
-     * Shows a failover notification with sound.
+     * Shows a silent failover notification without sound or vibration.
      */
     fun showFailoverNotification() {
         val service = getService() ?: return
+        val nm = getNotificationManager()
         val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val id = "failover_channel_id"
-            val chan = NotificationChannel(id, "Failover Alerts", NotificationManager.IMPORTANCE_DEFAULT)
-            getNotificationManager()?.createNotificationChannel(chan)
+            val id = "failover_channel_silent_id"
+            runCatching { nm?.deleteNotificationChannel("failover_channel_id") }
+            if (nm?.getNotificationChannel(id) == null) {
+                val chan = NotificationChannel(
+                    id,
+                    "Failover Alerts",
+                    android.app.NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                }
+                nm?.createNotificationChannel(chan)
+            }
             id
         } else {
             ""
@@ -417,11 +475,14 @@ object NotificationManager {
             .setSmallIcon(R.drawable.ic_stat_name)
             .setContentTitle(service.getString(R.string.failover_notification_title))
             .setContentText(service.getString(R.string.failover_notification_content))
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
+            .setSound(null)
+            .setVibrate(null)
             .setAutoCancel(true)
             .setTimeoutAfter(10000) // Автоматически убирать через 10 секунд
 
-        getNotificationManager()?.notify(NOTIFICATION_ID + 1, builder.build())
+        nm?.notify(NOTIFICATION_ID + 1, builder.build())
     }
 
     /**

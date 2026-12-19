@@ -187,6 +187,9 @@ object V2WScannerEngine {
         val tcpConcurrency = MmkvManager.getV2wTcpConcurrency()
         val fullVerifyMode = MmkvManager.isV2wFullVerifyMode()
         val profileCheckEnabled = MmkvManager.decodeSettingsBool(AppConfig.PREF_PROFILE_CHECK_ENABLED, true)
+        val esapMode = AndroidEsapManager.resolveCurrentMode()
+        val isExitNodeMode = (esapMode == com.kiktor.v2whitelist.core.domain.esap.EsapMode.EXIT_NODE)
+        val esapRegexMap = AndroidEsapManager.buildGroupRegexMap()
 
         if (showInitStatus && internetStatus == 0) {
             sendStatus(context.getString(R.string.v2w_core_init))
@@ -219,6 +222,15 @@ object V2WScannerEngine {
                     )
                     if (candidate != null && seenGuids.add(candidate.guid)) {
                         GeekModeLogger.log("v2w-core", "Node responded: ${candidate.profile.remarks} (${delay}ms, v2wChecked=${candidate.checkedByV2W})")
+                        AndroidEsapManager.recordSmartConnectCandidateIfAbsent(
+                            guid = candidate.guid,
+                            profile = candidate.profile,
+                            alive = true,
+                            latencyMs = candidate.delay.takeIf { it > 0L },
+                            isExitNode = isExitNodeMode,
+                            serviceCount = 0,
+                            regexMap = esapRegexMap
+                        )
                         channel.trySend(candidate)
                     }
                 }
@@ -287,6 +299,18 @@ object V2WScannerEngine {
                             connected = true
                             break
                         } else {
+                            val outcome = AndroidEsapManager.consumeVerifyOutcome(candidate.guid)
+                            val isAlive = outcome?.first ?: candidate.checkedByV2W
+                            val resolvedLatency = outcome?.second ?: candidate.delay.takeIf { it > 0L }
+                            AndroidEsapManager.recordSmartConnectCandidate(
+                                guid = candidate.guid,
+                                profile = candidate.profile,
+                                alive = isAlive,
+                                latencyMs = resolvedLatency,
+                                isExitNode = isExitNodeMode,
+                                serviceCount = 0,
+                                regexMap = esapRegexMap
+                            )
                             onCandidateRejected?.invoke(candidate.guid, candidate.profile)
                             if (showInitStatus && internetStatus == 0) {
                                 sendStatus(context.getString(R.string.status_profile_check_failed))
@@ -335,5 +359,120 @@ object V2WScannerEngine {
             sendStatus(context.getString(R.string.status_no_servers))
         }
         return@coroutineScope false
+    }
+
+    /**
+     * Фоновый поиск одного рабочего резервного узла для мульти-туннеля (Hot-Standby) через v2w-core.
+     * Использует щадящую конкурентность и останавливает скан сразу после первого прошедшего верификацию узла.
+     */
+    suspend fun findFirstVerifiedStandby(
+        context: Context,
+        servers: List<Pair<String, ProfileItem>>,
+        shouldContinue: () -> Boolean
+    ): Pair<String, ProfileItem>? = coroutineScope {
+        if (servers.isEmpty() || !shouldContinue()) return@coroutineScope null
+
+        val verifyConcurrency = MmkvManager.getV2wCoreConcurrency().coerceIn(8, 20)
+        val tcpConcurrency = MmkvManager.getV2wTcpConcurrency().coerceIn(24, 60)
+        val fullVerifyMode = MmkvManager.isV2wFullVerifyMode()
+        val profileCheckEnabled = MmkvManager.decodeSettingsBool(AppConfig.PREF_PROFILE_CHECK_ENABLED, true)
+
+        val (payload, urlToGuid) = buildScanPayloadAndMap(
+            servers = servers,
+            fullVerifyMode = fullVerifyMode,
+            tcpConcurrency = tcpConcurrency,
+            verifyConcurrency = verifyConcurrency
+        )
+        if (urlToGuid.isEmpty()) return@coroutineScope null
+
+        val channel = Channel<V2WScanCandidate>(Channel.UNLIMITED)
+        val scanContinuation = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.CancellableContinuation<Unit>?>(null)
+        val seenGuids = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        val callback = object : V2WScanCallback {
+            override fun onServerSuccess(configUrl: String?, delay: Long) {
+                val cont = scanContinuation.get()
+                if (cont?.isActive != true || !shouldContinue()) return
+                if (configUrl != null) {
+                    val candidate = resolveAndTagScanResult(
+                        configUrl = configUrl,
+                        delay = delay,
+                        fullVerifyMode = fullVerifyMode,
+                        urlToGuid = urlToGuid,
+                        servers = servers
+                    )
+                    if (candidate != null && seenGuids.add(candidate.guid)) {
+                        GeekModeLogger.log("MultiTunnel", "v2w-core standby hit: ${candidate.profile.remarks} (${delay}ms, v2wChecked=${candidate.checkedByV2W})")
+                        channel.trySend(candidate)
+                    }
+                }
+            }
+
+            override fun onScanComplete(totalSuccess: Long, totalFailed: Long) {
+                val cont = scanContinuation.get()
+                if (cont?.isActive != true) return
+                GeekModeLogger.log("MultiTunnel", "v2w-core standby scan complete: success=$totalSuccess, failed=$totalFailed")
+                if (cont.isActive) {
+                    cont.resume(Unit) { }
+                }
+            }
+        }
+
+        var winner: Pair<String, ProfileItem>? = null
+        try {
+            coroutineScope {
+                val scannerJob = launch(Dispatchers.IO) {
+                    try {
+                        kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+                            scanContinuation.set(cont)
+                            cont.invokeOnCancellation {
+                                Libv2ray.stopV2WScanner()
+                            }
+                            kotlin.concurrent.thread {
+                                try {
+                                    Libv2ray.runV2WScanner(payload, verifyConcurrency.toLong(), callback)
+                                } catch (e: Exception) {
+                                    if (cont.isActive) {
+                                        cont.resumeWithException(e)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        GeekModeLogger.log("MultiTunnel", "v2w-core standby error: ${e.message}")
+                    } finally {
+                        channel.close()
+                    }
+                }
+
+                for (candidate in channel) {
+                    if (!isActive || !shouldContinue()) break
+                    val ok = if (profileCheckEnabled) {
+                        NodeTesterManager.verifyProfile(
+                            context = context,
+                            guid = candidate.guid,
+                            showStatus = false,
+                            speedOnlyMode = candidate.checkedByV2W,
+                            preMeasuredLatencyMs = candidate.delay
+                        )
+                    } else {
+                        true
+                    }
+                    if (ok) {
+                        winner = candidate.guid to candidate.profile
+                        scannerJob.cancel()
+                        break
+                    }
+                }
+                if (scannerJob.isActive) {
+                    scannerJob.cancel()
+                }
+            }
+        } finally {
+            Libv2ray.stopV2WScanner()
+        }
+
+        winner
     }
 }

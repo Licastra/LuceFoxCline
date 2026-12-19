@@ -52,6 +52,8 @@ object AppConfig {
     const val PREF_AUTO_FAILOVER_INTERVAL_SEC = "pref_auto_failover_interval_sec"
     const val PREF_SMART_FAILOVER_THRESHOLD_KBPS = "pref_smart_failover_threshold_kbps"
     const val PREF_SMART_FAILOVER_STALL_SEC = "pref_smart_failover_stall_sec"
+    const val PREF_VPN_KILLSWITCH = "pref_vpn_killswitch"
+    const val PREF_VPN_KILLSWITCH_HOLD = "pref_vpn_killswitch_hold"
     const val PREF_NETWORK_CHECK_ENABLED = "pref_network_check_enabled"
     const val PREF_NETWORK_CHECK_URL_1 = "pref_network_check_url_1"
     const val PREF_NETWORK_CHECK_URL_2 = "pref_network_check_url_2"
@@ -120,8 +122,14 @@ object AppConfig {
     /** Location filter settings */
     const val PREF_LOCATION_FILTER_MODE = "pref_location_filter_mode" // "exclude" or "whitelist"
     const val PREF_LOCATION_FILTER_SET = "pref_location_filter_set"  // Set<String> of emoji flags
+    const val PREF_LOCATION_FILTER_SORT = "pref_location_filter_sort"
     const val LOCATION_FILTER_MODE_EXCLUDE = "exclude"
     const val LOCATION_FILTER_MODE_WHITELIST = "whitelist"
+    const val LOCATION_FILTER_SORT_COUNT = "COUNT"
+    const val LOCATION_FILTER_SORT_ALPHA = "ALPHA"
+
+    /** Persisted server list filters */
+    const val PREF_SERVER_LIST_FILTER_JSON = "pref_server_list_filter_json"
 
     /** Profile verification (beta) */
     const val PREF_PROFILE_CHECK_ENABLED = "pref_profile_check_enabled"
@@ -171,6 +179,14 @@ object AppConfig {
     const val PREF_CUSTOM_ENDPOINT_SELECTED_NAME = "pref_custom_endpoint_selected_name"
     const val PREF_ENDPOINT_E2E_CHECK_ENABLED = "pref_endpoint_e2e_check_enabled"
     const val PREF_FULL_SCAN_CHECK_SERVICES = "pref_full_scan_check_services"
+
+    /** Multi-Tunnel (Hot-Standby) */
+    const val PREF_MULTI_TUNNEL_ENABLED = "pref_multi_tunnel_enabled"
+    const val PREF_MULTI_TUNNEL_COUNT = "pref_multi_tunnel_count"
+    const val PREF_MULTI_TUNNEL_AUTO_REPLENISH = "pref_multi_tunnel_auto_replenish"
+    const val PREF_MULTI_TUNNEL_RUNTIME_ACTIVE = "pref_multi_tunnel_runtime_active"
+    const val PREF_MULTI_TUNNEL_RUNTIME_SLOTS = "pref_multi_tunnel_runtime_slots"
+    const val PREF_MULTI_TUNNEL_RUNTIME_HAS_STANDBY = "pref_multi_tunnel_runtime_has_standby"
 
     /** Personal Servers (Личные сервера) */
     const val PREF_PERSONAL_SERVERS_CONFIG = "pref_personal_servers_config"
@@ -304,6 +320,8 @@ object AppConfig {
     const val MSG_STATE_STOP_SUCCESS = 41
     const val MSG_STATE_RESTART = 5
     const val MSG_STATE_SWITCH_SERVER = 51
+    const val MSG_MULTI_TUNNEL_SWITCH = 52
+    const val MSG_MULTI_TUNNEL_SWITCH_FAILED = 53
     const val MSG_STATE_RELOAD_SERVER_LIST = 62
     const val MSG_MEASURE_DELAY = 6
     const val MSG_MEASURE_DELAY_SUCCESS = 61
@@ -313,6 +331,7 @@ object AppConfig {
     const val MSG_MEASURE_CONFIG_NOTIFY = 73
     const val MSG_MEASURE_CONFIG_FINISH = 74
     const val MSG_UI_STATUS_UPDATE = 80
+    const val MSG_GEEK_LOG = 81
     /** Пауза VPN (сохранить guid, остановить сервис) */
     const val MSG_STATE_PAUSE = 91
     /** Возобновить VPN (восстановить сохранённый guid и поднять туннель) */
