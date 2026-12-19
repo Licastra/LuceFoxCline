@@ -1,0 +1,220 @@
+name: LuceFox Upstream Auto-Sync & Build
+
+on:
+  schedule:
+    # Проверка новых стабильных релизов NullCoreDeveloper/v2whitelist каждые 6 часов
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'Конкретный тег upstream (например v1.3.3; пусто = последний стабильный релиз)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lucefox-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Upstream Release into Master
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      synced: ${{ steps.merge.outputs.synced }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout master with full history
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Check latest upstream stable release
+        id: check
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.target_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+
+          if [[ -n "${INPUT_TAG}" ]]; then
+            UPSTREAM_TAG="${INPUT_TAG}"
+          else
+            UPSTREAM_TAG=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/NullCoreDeveloper/v2whitelist/releases/latest" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin).get("tag_name", "").strip())')
+          fi
+
+          if [[ -z "${UPSTREAM_TAG}" ]]; then
+            echo "::error::Не удалось получить tag_name последнего релиза upstream"
+            exit 1
+          fi
+
+          VERSION="${UPSTREAM_TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Некорректный формат тега upstream: ${UPSTREAM_TAG}"
+            exit 1
+          fi
+
+          echo "tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          if git rev-parse -q --verify "refs/tags/${UPSTREAM_TAG}" >/dev/null; then
+            echo "Тег ${UPSTREAM_TAG} уже есть в Licastra/LuceFoxCline — обновление не требуется."
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Найден новый релиз upstream: ${UPSTREAM_TAG}"
+            echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream tag and verify LuceFox integrity
+        id: merge
+        if: steps.check.outputs.needs_sync == 'true'
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ steps.check.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "synced=false" >> "$GITHUB_OUTPUT"
+
+          git config user.name "Licastra"
+          git config user.email "322062701+Licastra@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/NullCoreDeveloper/v2whitelist.git
+          git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/upstream-${UPSTREAM_TAG}"
+
+          set +e
+          git merge --no-commit --no-ff "refs/tags/upstream-${UPSTREAM_TAG}"
+          MERGE_EXIT=$?
+          set -e
+
+          # Всегда сохраняем наши .github/workflows/* (GITHUB_TOKEN не имеет права менять workflow-файлы)
+          if [ $MERGE_EXIT -ne 0 ]; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U)
+            NON_WF_CONFLICTS=$(printf '%s\n' "$CONFLICTS" | grep -v '^\.github/workflows/' || true)
+            if [[ -n "$NON_WF_CONFLICTS" ]]; then
+              echo "::error::Обнаружены конфликты при слиянии ${UPSTREAM_TAG}:"
+              printf '%s\n' "$NON_WF_CONFLICTS"
+              git merge --abort || true
+
+              # Создаём Issue с уведомлением о конфликте (без дублирования)
+              export CONFLICT_FILES="$NON_WF_CONFLICTS"
+              python3 - << 'PYEOF'
+          import json, os, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          tag = os.environ["UPSTREAM_TAG"]
+          files = os.environ["CONFLICT_FILES"].strip().splitlines()
+          title = f"Upstream sync conflict: {tag}"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "lucefox-upstream-sync",
+          }
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/issues?state=open&per_page=50",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req) as resp:
+              open_issues = json.load(resp)
+
+          if any(i.get("title") == title for i in open_issues):
+              print(f"Issue '{title}' уже открыт — дубликат не создаётся.")
+          else:
+              file_list = "\n".join(f"- `{f}`" for f in files)
+              body = (
+                  f"Автоматическое слияние нового релиза upstream **{tag}** (`NullCoreDeveloper/v2whitelist`) "
+                  f"остановлено из-за конфликтов слияния. Ветка `master` не изменена.\n\n"
+                  f"### Конфликтные файлы\n{file_list}\n\n"
+                  f"### Как обновить вручную локально\n"
+                  f"```bash\n"
+                  f"git fetch origin master\n"
+                  f"git checkout master && git pull\n"
+                  f"git fetch https://github.com/NullCoreDeveloper/v2whitelist.git tag {tag}\n"
+                  f"git merge --no-commit --no-ff FETCH_HEAD\n"
+                  f"git reset HEAD -- .github/workflows/ && git checkout HEAD -- .github/workflows/ && git clean -fd -- .github/workflows/\n"
+                  f"# разрешите конфликты, проверьте LUCEFOX-правки и выполните:\n"
+                  f"git commit -m \"sync: merge upstream {tag}\"\n"
+                  f"git tag -a {tag} -m \"LuceFox {tag}\"\n"
+                  f"git push origin master {tag}\n"
+                  f"```\n"
+              )
+              payload = json.dumps({"title": title, "body": body}).encode("utf-8")
+              post = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/issues",
+                  data=payload,
+                  headers=headers,
+                  method="POST",
+              )
+              with urllib.request.urlopen(post) as resp:
+                  created = json.load(resp)
+                  print("Создан Issue:", created.get("html_url"))
+          PYEOF
+              exit 1
+            fi
+          fi
+
+          # Возвращаем .github/workflows/ в точное состояние нашего HEAD
+          git reset HEAD -- .github/workflows/ || true
+          git checkout HEAD -- .github/workflows/
+          git clean -fd -- .github/workflows/
+
+          # Проверяем, что не осталось неразрешённых файлов
+          if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+            echo "::error::Остались неразрешённые конфликты после восстановления .github/workflows/"
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Проверка целостности LuceFox-правок и безопасности перед коммитом
+          python3 tools/security_guard.py
+          grep -q 'applicationId = "com.lucefox.vpn"' V2rayNG/app/build.gradle.kts
+          grep -q 'Licastra/LuceFoxCline' V2rayNG/app/src/main/java/com/kiktor/v2whitelist/AppConfig.kt
+          grep -q 'LUCEFOX_SIMPLE_UI = true' V2rayNG/app/src/main/java/com/kiktor/v2whitelist/ui/MainActivity.kt
+          python3 - << 'PYEOF'
+          import xml.etree.ElementTree as ET, pathlib
+          for f in [
+              "V2rayNG/app/src/main/res/layout/activity_main.xml",
+              "V2rayNG/app/src/main/res/values/strings.xml",
+              "V2rayNG/app/src/main/res/values-ru/strings.xml",
+              "V2rayNG/app/src/main/res/xml/shortcuts.xml",
+          ]:
+              ET.parse(pathlib.Path(f))
+          print("XML sanity check OK")
+          PYEOF
+
+          git commit -m "sync: merge upstream ${UPSTREAM_TAG} into LuceFox"
+          git tag -d "upstream-${UPSTREAM_TAG}" || true
+          git tag -a "${UPSTREAM_TAG}" -m "LuceFox ${UPSTREAM_TAG} (synced with upstream)"
+          git push origin master "refs/tags/${UPSTREAM_TAG}"
+
+          echo "synced=true" >> "$GITHUB_OUTPUT"
+          echo "Успешно синхронизировано с upstream ${UPSTREAM_TAG}!"
+
+  build-release:
+    name: Build & Publish Synced LuceFox APK
+    needs: sync
+    if: needs.sync.outputs.synced == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/lucefox-android.yml
+    with:
+      version_name: ${{ needs.sync.outputs.version }}
+      create_release: true
+      ref: ${{ needs.sync.outputs.tag }}
+    secrets: inherit
